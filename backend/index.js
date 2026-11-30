@@ -7,6 +7,7 @@ import cors from "cors";
 import helmet from "helmet";
 import {rejectOperators, errorHandler} from "./utils/security.js";
 import authRoutes from "./routes/authRoutes.js";
+import { HIDDEN_PROGRAM_PATHS, hiddenProgramsGate } from "./utils/hiddenPrograms.js";
 import ugstudentbtpRoutes from "./routes/ugstudentbtpRoutes.js";
 import staffbtpRoutes from "./routes/staffbtpRoutes.js";
 import facultybtpRoutes from "./routes/facultybtpRoutes.js";
@@ -46,6 +47,9 @@ env.config();
 connectDB();
 
 app.use("/auth", authRoutes);
+
+// Hidden modules: closed to everyone but the allowed emails (see utils/hiddenPrograms.js).
+app.use(HIDDEN_PROGRAM_PATHS, hiddenProgramsGate);
 
 //BTP
 app.use("/student/btp", ugstudentbtpRoutes);
