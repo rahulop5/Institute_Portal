@@ -34,13 +34,46 @@ async function sortedSemesters() {
   });
 }
 
+// A department head (HOD) covers only some departments; the Dean, staff and
+// super-admins cover all of them. For an HOD, a faculty member's own department
+// decides what they see: every course a faculty member of their department
+// teaches, with only that faculty member's ratings (a course shared with
+// another department's faculty is split by faculty). Course.department and
+// the students enrolled don't matter.
+const isHod = (admin) =>
+  !Course.schema.path("department").enumValues.every((d) => admin.departments.includes(d));
+
+// Retired faculty: kept in the database (their past feedback stays), but left
+// out of faculty lists and pickers and can't be assigned to a course again.
+// They still appear in a semester where they taught a course.
+// Listed by Faculty _id.
+const RETIRED_FACULTY_IDS = ["6943cf63a076b3ca92a4c4cc"];
+const isRetired = (faculty) => !!faculty?._id && RETIRED_FACULTY_IDS.includes(String(faculty._id));
+const retiredMessage = (list) =>
+  `${list.map((f) => f.name || f.email).join(", ")} ${list.length === 1 ? "has" : "have"} retired and can't be assigned to a course.`;
+
+// Semester courses taught by at least one faculty member of these departments.
+async function courseFilterForHod(departments, semester) {
+  const facultyIds = await Faculty.distinct("_id", { dept: { $in: departments } });
+  return { semester, faculty: { $in: facultyIds } };
+}
+
 // Students enrolled in one semester's courses, split by whether they have
-// submitted that semester's feedback (other semesters don't count).
+// submitted that semester's feedback (other semesters don't count). HODs only
+// get the courses their department's faculty teach.
 export const adminDashboardStudent = async (req, res) => {
   try {
     const semester = req.query.semester || getCurrentSemester();
 
-    const courses = await Course.find({ semester })
+    const adminFn = await Admin.findOne({ email: req.user.email }).lean();
+    if (!adminFn) {
+      return res.status(404).json({ message: "Admin profile not found" });
+    }
+    const courseFilter = isHod(adminFn)
+      ? await courseFilterForHod(adminFn.departments, semester)
+      : { semester };
+
+    const courses = await Course.find(courseFilter)
       .select("name code ug department")
       .lean();
     const enrollments = await Enrollment.find({
@@ -111,15 +144,22 @@ export const adminDashboardFaculty = async (req, res) => {
     // Determine semester filter
     const semesterFilter = req.query.semester || getCurrentSemester();
 
-    // Faculty of the admin's departments, plus faculty from other departments
-    // who teach a course in them this semester (only those courses count).
-    const teachingHere = await Course.distinct("faculty", {
-      department: { $in: adminDept },
-      semester: semesterFilter,
-    });
-    const faculties = await Faculty.find({
-      $or: [{ dept: { $in: adminDept } }, { _id: { $in: teachingHere } }],
-    }).lean();
+    // HODs: only faculty of their departments, with every course they teach.
+    // Everyone else: faculty of the admin's departments, plus faculty from
+    // other departments who teach a course in them this semester (only those
+    // courses count).
+    let faculties;
+    if (isHod(adminFn)) {
+      faculties = await Faculty.find({ dept: { $in: adminDept } }).lean();
+    } else {
+      const teachingHere = await Course.distinct("faculty", {
+        department: { $in: adminDept },
+        semester: semesterFilter,
+      });
+      faculties = await Faculty.find({
+        $or: [{ dept: { $in: adminDept } }, { _id: { $in: teachingHere } }],
+      }).lean();
+    }
 
     // Courses each faculty member teaches this semester, for the course and
     // year filters. Faculty from another department only list courses in the
@@ -165,7 +205,7 @@ export const adminDashboardFaculty = async (req, res) => {
     // For each faculty, gather analytics
     for (const faculty of faculties) {
       const ownDept = adminDept.includes(faculty.dept);
-      if (hideIdle && coursesOf(faculty).length === 0) continue;
+      if ((hideIdle || isRetired(faculty)) && coursesOf(faculty).length === 0) continue;
       const analytics = await Analytics.findOne({ faculty: faculty._id })
         .populate({
           path: "courses.course",
@@ -304,8 +344,12 @@ export const adminDashboardCourse = async (req, res) => {
     // Determine semester filter (query param or default to current)
     const semesterFilter = req.query.semester || getCurrentSemester();
 
-    // Fetch courses for the admin's department filtered by semester
-    const courses = await Course.find({ department: { $in: adminDept }, semester: semesterFilter }).lean();
+    // HODs: courses their department's faculty teach this semester (whichever
+    // department runs them). Everyone else: courses of the admin's departments.
+    const courseFilter = isHod(adminFn)
+      ? await courseFilterForHod(adminDept, semesterFilter)
+      : { department: { $in: adminDept }, semester: semesterFilter };
+    const courses = await Course.find(courseFilter).lean();
 
     // Fetch faculties for the admin's department
     const faculties = await Faculty.find({ dept: { $in: adminDept } }).lean();
@@ -315,7 +359,7 @@ export const adminDashboardCourse = async (req, res) => {
       .json({ message: "No faculties found", faculties: [] });
     }
     
-    const facultyEmails = faculties.map((fac) => ({
+    const facultyEmails = faculties.filter((fac) => !isRetired(fac)).map((fac) => ({
       id: fac._id,
       email: fac.email,
       name: fac.name,
@@ -408,7 +452,12 @@ export const viewCourse = async (req, res) => {
     if (!adminFn) {
         return res.status(404).json({ message: "Admin profile not found" });
     }
-    if (!adminFn.departments.includes(course.department)) {
+    // HODs: allowed when one of the course's faculty is in their department.
+    // Everyone else: when the course is in one of the admin's departments.
+    const allowed = isHod(adminFn)
+      ? course.faculty.some((f) => f && adminFn.departments.includes(f.dept))
+      : adminFn.departments.includes(course.department);
+    if (!allowed) {
         return res.status(403).json({ message: "Access denied: Course belongs to another department" });
     }
 
@@ -423,7 +472,8 @@ export const viewCourse = async (req, res) => {
     // Optimization: filtering by department to only show relevant faculty
     // But if cross-dept teaching is allowed, we might need all. 
     // Assuming dept scope for now based on admin restriction.
-    const allFaculties = await Faculty.find({ dept: { $in: adminFn.departments } }, "name email dept").lean();
+    const allFaculties = (await Faculty.find({ dept: { $in: adminFn.departments } }, "name email dept").lean())
+      .filter((f) => !isRetired(f));
 
     return res.status(200).json({
       message: "Course details fetched successfully",
@@ -471,10 +521,12 @@ export const viewFaculty = async (req, res) => {
       return res.status(403).json({ message: "Access denied: Staff members cannot view faculty ratings." });
     }
 
+    // HODs only see faculty of their own departments (with all their courses).
     const ownDept = adminFn.departments.includes(faculty.dept);
     if (
       !ownDept &&
-      !(await Course.exists({ faculty: faculty._id, department: { $in: adminFn.departments } }))
+      (isHod(adminFn) ||
+        !(await Course.exists({ faculty: faculty._id, department: { $in: adminFn.departments } })))
     ) {
         return res.status(403).json({ message: "Access denied: Faculty belongs to another department" });
     }
@@ -751,9 +803,14 @@ export const viewFacultyCourseStatistics = async (req, res) => {
     if (!adminFn) {
         return res.status(404).json({ message: "Admin profile not found" });
     }
-    // Allowed if the faculty is in the admin's departments, or the course is
-    // (a department head sees every course in their department, whoever teaches it).
+    // Allowed if the faculty is in the admin's departments. HODs: only then
+    // (a faculty member's rating goes to the head of their own department,
+    // whichever department runs the course). Everyone else: also when the
+    // course is in one of the admin's departments.
     if (!adminFn.departments.includes(facultyDoc.dept)) {
+        if (isHod(adminFn)) {
+            return res.status(403).json({ message: "Access denied: Faculty belongs to another department" });
+        }
         const course = await Course.findById(courseId, "department").lean();
         if (!course || !adminFn.departments.includes(course.department)) {
             return res.status(403).json({ message: "Access denied: Faculty belongs to another department" });
@@ -943,6 +1000,12 @@ export const addCourse = async (req, res) => {
         message: "Some faculty emails not found",
         missing,
       });
+    }
+    const retiredAdded = facultyDocs.filter(isRetired);
+    if (retiredAdded.length) {
+      await session.abortTransaction();
+      session.endSession();
+      return res.status(400).json({ message: retiredMessage(retiredAdded) });
     }
 
     // Check for duplicate course code
@@ -1503,6 +1566,12 @@ export const addFacultyStudentstoCourse = async (req, res) => {
 
     const facultyIds = facultyDocs.map((f) => f._id);
     const currentIds = course.faculty.map((f) => f.toString());
+    const retiredAdded = facultyDocs.filter((f) => isRetired(f) && !currentIds.includes(f._id.toString()));
+    if (retiredAdded.length) {
+      await session.abortTransaction();
+      session.endSession();
+      return res.status(400).json({ message: retiredMessage(retiredAdded) });
+    }
     const newFacultyIds = facultyIds.filter(
       (id) => !currentIds.includes(id.toString())
     );
@@ -1661,6 +1730,13 @@ export const updateCourseDetails = async (req, res) => {
         }
         if ((await Faculty.countDocuments({ _id: { $in: facultyIds } })) !== facultyIds.length) {
           return res.status(400).json({ message: "One of those faculty members doesn't exist" });
+        }
+        // Retired faculty already on the course may stay; they can't be newly added.
+        const currentIds = course.faculty.map((id) => id.toString());
+        const retiredAdded = (await Faculty.find({ _id: { $in: facultyIds } }, "name email").lean())
+          .filter((f) => isRetired(f) && !currentIds.includes(f._id.toString()));
+        if (retiredAdded.length) {
+          return res.status(400).json({ message: retiredMessage(retiredAdded) });
         }
         course.faculty = facultyIds;
 
