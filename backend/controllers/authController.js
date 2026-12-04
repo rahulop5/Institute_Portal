@@ -66,11 +66,14 @@ export const authFacultyMiddleware = verifyAs(["Faculty"]);
 // Opening/closing feedback and resetting a semester's feedback affect every
 // department at once, so only Dean Academic accounts (Admins with
 // Admin.isDean set) and the portal super-admins below may do them.
-// Set in the server's .env (comma-separated), e.g. SUPER_ADMIN_EMAILS=prod.admin@iiits.in.
-// Not in the code, so the list can change without a deploy and isn't public in the repo. Unset = none.
+// Set in the server's .env (comma-separated), e.g. SUPER_ADMIN_EMAILS=prod.admin@iiits.in,
+// so the list can change without a deploy. Unset = prod.admin, as before this setting existed.
 // Read on each check because dotenv loads after this module is imported.
-const superAdminEmails = () =>
-  (process.env.SUPER_ADMIN_EMAILS || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
+const DEFAULT_SUPER_ADMINS = ["prod.admin@iiits.in"];
+const superAdminEmails = () => {
+  const list = (process.env.SUPER_ADMIN_EMAILS || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
+  return list.length ? list : DEFAULT_SUPER_ADMINS;
+};
 const isSuperAdmin = (admin) => superAdminEmails().includes(admin.email?.toLowerCase());
 
 export const canControlFeedback = (admin) =>
