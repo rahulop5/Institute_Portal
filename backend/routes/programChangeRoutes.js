@@ -17,6 +17,11 @@ import {
     updateTopicAsStudent,
     updateTopicAsStaff,
     listProjectsForUGProjects,
+    listForUGProjects,
+    editProjectAsUGProjects,
+    requestGuideChangeAsUGProjects,
+    requestRemovalAsUGProjects,
+    withdrawAsUGProjects,
     listAllProjects,
     listAllRequests,
   getProjectDetail,
@@ -41,7 +46,12 @@ router.post("/student/topic", authStudentMiddleware, updateTopicAsStudent);
 router.get("/ugprojects/projects", authUGProjectsMiddleware, listProjectsForUGProjects);
 router.get("/ugprojects/project", authUGProjectsMiddleware, getProjectDetail);
 router.get("/assistantdean/project", authAssistantDeanMiddleware, getProjectDetail);
-router.post("/ugprojects/topic", authUGProjectsMiddleware, updateTopicAsStaff("UGProjects"));
+// UG Projects: edit a confirmed project's details, or ask for a guide change /
+// removal (decided by the new guide and / or the Assistant Dean).
+router.post("/ugprojects/project/edit", authUGProjectsMiddleware, editProjectAsUGProjects);
+router.post("/ugprojects/guide", authUGProjectsMiddleware, requestGuideChangeAsUGProjects);
+router.post("/ugprojects/remove", authUGProjectsMiddleware, requestRemovalAsUGProjects);
+router.post("/ugprojects/withdraw", authUGProjectsMiddleware, withdrawAsUGProjects);
 // Admin: read-only view of every project
 router.get("/admin/projects", authAdminMiddleware, listAllProjects);
 // Dean only: every request and each step it went through
@@ -61,13 +71,13 @@ router.get("/ugprojects/link/options", authUGProjectsMiddleware, linkOptions);
 router.post("/ugprojects/link", authUGProjectsMiddleware, linkStudent);
 router.post("/ugprojects/link/bulk", authUGProjectsMiddleware, linkStudentsBulk);
 
-// Approval chain: UG Projects -> Assistant Dean Academics -> guide
-router.get("/ugprojects", authUGProjectsMiddleware, listForReviewer("pending_ugprojects"));
-router.post("/ugprojects/decide", authUGProjectsMiddleware, decideForReviewer("pending_ugprojects"));
+// UG Projects follows every request (read-only); see utils/requestStages.js
+// for who approves what.
+router.get("/ugprojects", authUGProjectsMiddleware, listForUGProjects);
 router.get("/assistantdean/projects", authAssistantDeanMiddleware, listProjectsForUGProjects);
-router.get("/assistantdean", authAssistantDeanMiddleware, listForReviewer("pending_assistantdean"));
-router.post("/assistantdean/decide", authAssistantDeanMiddleware, decideForReviewer("pending_assistantdean"));
-router.get("/faculty", authFacultyMiddleware, listForReviewer("pending_faculty"));
-router.post("/faculty/decide", authFacultyMiddleware, decideForReviewer("pending_faculty"));
+router.get("/assistantdean", authAssistantDeanMiddleware, listForReviewer("assistantdean"));
+router.post("/assistantdean/decide", authAssistantDeanMiddleware, decideForReviewer("assistantdean"));
+router.get("/faculty", authFacultyMiddleware, listForReviewer("faculty"));
+router.post("/faculty/decide", authFacultyMiddleware, decideForReviewer("faculty"));
 
 export default router;

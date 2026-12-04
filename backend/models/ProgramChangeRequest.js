@@ -18,7 +18,7 @@ const programChangeRequestSchema = new mongoose.Schema(
     program: { type: String, enum: ["btp", "honors", "ap"], required: true },
     // team_add: a student on an Additional Project asks to add a teammate
     // (before the first evaluation): guide -> UG Projects -> Assistant Dean.
-    type: { type: String, enum: ["drop", "switch", "guide_change", "topic_change", "enrollment", "team_add"], required: true },
+    type: { type: String, enum: ["drop", "switch", "guide_change", "topic_change", "enrollment", "team_add", "delete"], required: true },
     // switch only: "continue" carries the project (and its marks) into the
     // other program, "fresh" closes it so the student applies for a new topic.
     switchMode: { type: String, enum: ["continue", "fresh"] },

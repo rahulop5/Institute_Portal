@@ -1,4 +1,5 @@
 import { oid, normEmail, clip, markListProblem } from "../utils/security.js";
+import { isFinal, OPEN_ROUND, finalizeRound } from "../utils/evaluationRounds.js";
 import { projectStartSemester } from "../utils/semesterUtils.js";
 import Faculty from "../models/Faculty.js";
 import ProgramChangeRequest from "../models/ProgramChangeRequest.js";
@@ -285,6 +286,10 @@ export const evaluateHonorsProjectasGuide = async (req, res) => {
       return res.status(400).json({ message: `Honors has reached the maximum number of evaluations (${maxEvaluations}). Mark the project complete instead of evaluating again.` });
     }
 
+    if (await HonorsEvaluation.exists({ projectRef: project._id, ...OPEN_ROUND })) {
+      return res.status(400).json({ message: "Save the final marks of the last evaluation before starting the next one." });
+    }
+
     const roundMaxMarks = evaluationConfig[existingEvalCount % evaluationConfig.length].maxMarks;
     for (const m of marks) {
       if (typeof m.guidemarks !== "number" || m.guidemarks < 0 || m.guidemarks > roundMaxMarks) {
@@ -292,9 +297,6 @@ export const evaluateHonorsProjectasGuide = async (req, res) => {
       }
     }
 
-    // No panel evaluators means there's nothing to pool - the guide's marks
-    // are the final marks, so release them to the student immediately.
-    const hasEvaluators = project.evaluators.length > 0;
     // marks[].studentId from the client is the Student _id, but marksgiven.student
     // must ref HonorsRegistration - resolve each one against this project's own team.
     const marksgiven = marks.map(m => {
@@ -307,14 +309,14 @@ export const evaluateHonorsProjectasGuide = async (req, res) => {
       return {
         student: projectStudent.student._id,
         guidemarks: m.guidemarks,
-        totalgrade: hasEvaluators ? undefined : String(m.guidemarks),
       };
     });
 
     const newEval = new HonorsEvaluation({
         projectRef: project._id,
         time: new Date(),
-        canstudentsee: !hasEvaluators,
+        // The guide saves the final marks and decides when the student sees them.
+        canstudentsee: false,
         remark,
         marksgiven,
         maxMarks: roundMaxMarks,
@@ -324,7 +326,7 @@ export const evaluateHonorsProjectasGuide = async (req, res) => {
 
     const newEvalCount = existingEvalCount + 1;
     if (newEvalCount >= maxEvaluations) {
-      return res.status(201).json({ message: `Evaluation submitted. All ${maxEvaluations} rounds done - release marks if needed, then mark the project complete.` });
+      return res.status(201).json({ message: `Evaluation submitted. All ${maxEvaluations} rounds done - save the final marks, then mark the project complete.` });
     }
 
     return res.status(201).json({ message: "Evaluation submitted" });
@@ -354,7 +356,7 @@ export const evaluateHonorsProjectasEval = async (req, res) => {
 
         const evalIndex = evaluation.panelEvaluations.findIndex(e => e.evaluator._id.toString() === user._id.toString());
         if (evalIndex === -1) return res.status(403).json({ message: "Not an evaluator" });
-        if (evaluation.canstudentsee) return res.status(400).json({ message: "These marks were already sent to the student and can\'t be changed" });
+        if (isFinal(evaluation)) return res.status(400).json({ message: "The guide has already saved the final marks for this evaluation, so they can\'t be changed" });
 
         const roundMaxMarks = evaluation.maxMarks ?? 50;
         for (const m of panelmarks) {
@@ -394,9 +396,9 @@ export const releaseHonorsEvaluation = async (req, res) => {
         const { marks } = req.body;
         const projid = oid(req.body.projid);
         const evalId = oid(req.body.evalId);
-        const markProblem = markListProblem(marks);
+        const markProblem = marks === undefined ? null : markListProblem(marks);
         if (markProblem) return res.status(400).json({ message: markProblem });
-        if (!projid || !evalId || !Array.isArray(marks)) {
+        if (!projid || !evalId || (marks !== undefined && !Array.isArray(marks))) {
             return res.status(400).json({ message: "Invalid request" });
         }
 
@@ -409,39 +411,8 @@ export const releaseHonorsEvaluation = async (req, res) => {
         const evaluation = await HonorsEvaluation.findOne({ _id: evalId, projectRef: project._id });
         if (!evaluation) return res.status(404).json({ message: "Evaluation not found" });
 
-        if (evaluation.canstudentsee) {
-            return res.status(400).json({ message: "This evaluation has already been sent to the student" });
-        }
-
-        const pendingEvaluators = evaluation.panelEvaluations.filter(e => !e.submitted);
-        if (pendingEvaluators.length > 0) {
-            return res.status(400).json({ message: `Waiting on ${pendingEvaluators.length} evaluator(s) to submit before this can be sent to the student` });
-        }
-
-        for (const m of marks) {
-            const projectStudent = project.students.find(
-                s => s.student?.student?.toString() === m.studentId
-            );
-            if (!projectStudent) {
-                return res.status(400).json({ message: `Student ${m.studentId} is not on this project` });
-            }
-            const markEntry = evaluation.marksgiven.find(
-                mg => mg.student.toString() === projectStudent.student._id.toString()
-            );
-            if (!markEntry) {
-                return res.status(400).json({ message: `No guide marks found for this student - evaluate as guide first` });
-            }
-            const total = typeof m.totalgrade === "number" || (typeof m.totalgrade === "string" && m.totalgrade.trim() !== "") ? Number(m.totalgrade) : NaN;
-            const maxMarks = evaluation.maxMarks ?? 50;
-            if (!Number.isFinite(total) || total < 0 || total > maxMarks) {
-                return res.status(400).json({ message: `Final marks must be between 0 and ${maxMarks}` });
-            }
-            markEntry.totalgrade = String(total);
-        }
-
-        evaluation.canstudentsee = true;
-        await evaluation.save();
-        return res.status(200).json({ message: "Evaluation sent to student" });
+        const result = await finalizeRound(project, evaluation, req.body);
+        return res.status(result.status).json({ message: result.message });
     } catch (err) {
         console.error(err);
         return res.status(500).json({ message: "Error releasing honors evaluation" });
@@ -478,7 +449,7 @@ export const assignEvaluator = async (req, res) => {
         await project.save();
 
         await HonorsEvaluation.updateMany(
-            { projectRef: project._id, canstudentsee: false, "panelEvaluations.evaluator": { $ne: targetFaculty._id } },
+            { projectRef: project._id, ...OPEN_ROUND, "panelEvaluations.evaluator": { $ne: targetFaculty._id } },
             { $push: { panelEvaluations: { evaluator: targetFaculty._id, submitted: false } } }
         );
 
@@ -515,7 +486,7 @@ export const removeEvaluator = async (req, res) => {
         await project.save();
 
         await HonorsEvaluation.updateMany(
-            { projectRef: project._id, canstudentsee: false },
+            { projectRef: project._id, ...OPEN_ROUND },
             { $pull: { panelEvaluations: { evaluator: targetFaculty._id, submitted: false } } }
         );
 
@@ -579,8 +550,8 @@ export const completeProject = async (req, res) => {
         if (evaluations.length < maxEvaluations) {
             return res.status(400).json({ message: `Only ${evaluations.length} of ${maxEvaluations} evaluations done - complete all evaluations first` });
         }
-        if (evaluations.some(e => !e.canstudentsee)) {
-            return res.status(400).json({ message: "Release marks to the student for the final evaluation before completing the project" });
+        if (evaluations.some(e => !isFinal(e))) {
+            return res.status(400).json({ message: "Save the final marks of every evaluation before completing the project" });
         }
 
         project.status = "completed";

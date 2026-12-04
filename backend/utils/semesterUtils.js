@@ -91,6 +91,8 @@ export function studentSemesterOn(batch, date) {
  * their original dates, so the numbering survives a switch.
  */
 export function projectStartSemester(batch, project, evaluations = []) {
+  // Entered by UG Projects for a project that began before it was added here.
+  if (project?.startSemester) return project.startSemester;
   const first = evaluations.reduce((min, ev) => (!min || ev.time < min ? ev.time : min), null);
   const started = first || project?._id?.getTimestamp?.();
   return studentSemesterOn(batch, started);
@@ -147,4 +149,78 @@ export function pickFacultySemester(requested, facultySemesters) {
   const current = getCurrentSemester();
   if (facultySemesters.length === 0 || facultySemesters.includes(current)) return current;
   return facultySemesters[0];
+}
+
+// The B.Tech has 8 semesters; no project runs past the last one.
+export const LAST_SEMESTER = 8;
+
+// How many semesters each program runs for.
+export const PROGRAM_LENGTH = { btp: 2, honors: 4, ap: 1 };
+
+// The last semester of a project that starts in `start` (null if unknown).
+// Never past Semester 8: a project entered late in the B.Tech still ends with it.
+export const projectEndSemester = (program, start) => (start ? Math.min(start + (PROGRAM_LENGTH[program] || 1) - 1, LAST_SEMESTER) : null);
+
+/**
+ * The calendar semester a student's semester number falls in, e.g. batch
+ * 2022, Semester 5 -> "Monsoon 2024". Null if the batch is unknown.
+ */
+export function semesterCalendarLabel(batch, semester) {
+  const year = parseInt(batch, 10);
+  if (!year || !semester) return null;
+  // Semester 1 is Monsoon of the admission year, 2 the next Spring, ...
+  return semester % 2 === 1 ? `Monsoon ${year + (semester - 1) / 2}` : `Spring ${year + semester / 2}`;
+}
+
+/**
+ * Reads a start semester as UG Projects might write it: a number ("5",
+ * "Sem 5", "Semester 5"), a code ("M24", "S25") or a name ("Monsoon 2024",
+ * "Spring 2025"). Codes and names need the student's batch to become a
+ * semester number. Returns { semester } or { error }; empty input -> {}.
+ */
+export function parseStartSemester(value, batch) {
+  const raw = String(value ?? "").trim();
+  if (!raw) return {};
+  const number = raw.match(/^(?:sem(?:ester)?\.?\s*)?(\d{1,2})$/i);
+  let semester = number ? Number(number[1]) : null;
+  if (!semester) {
+    const code = raw.match(/^([MS])\s*'?(\d{2})$/i) || raw.match(/^(monsoon|spring)\s*(\d{4})$/i);
+    if (!code) return { error: `"${raw}" is not a semester. Use a number like 5, or a term like M24 or Monsoon 2024.` };
+    const year = code[2].length === 2 ? 2000 + Number(code[2]) : Number(code[2]);
+    const monsoon = code[1][0].toLowerCase() === "m";
+    semester = studentSemesterOn(batch, new Date(year, monsoon ? 8 : 2, 1));
+    if (!semester) return { error: `"${raw}" can't be turned into a semester number: the student's batch is ${batch ? "later than that term" : "not recorded"}.` };
+  }
+  if (semester < 1 || semester > LAST_SEMESTER) return { error: `There is no Semester ${semester}: the B.Tech runs from Semester 1 to ${LAST_SEMESTER}.` };
+  return { semester };
+}
+
+/**
+ * Whether `semester` can be a project's start semester. UG Projects enters
+ * projects that already exist (an Honors project begun in Semester 4 for a
+ * student now in Semester 6), so the only rule is that it is a real semester.
+ * Returns a problem or null.
+ */
+export function startSemesterProblem(program, semester) {
+  if (!Number.isInteger(semester) || semester < 1 || semester > LAST_SEMESTER) {
+    return `Start semester must be from 1 to ${LAST_SEMESTER}.`;
+  }
+  return null;
+}
+
+/**
+ * The start semester of a project UG Projects is adding: the one they entered,
+ * or the student's current semester if they left it empty. A student past
+ * Semester 8 has no current semester to use, so it has to be entered.
+ * Returns { semester, entered, current } or { error }.
+ */
+export function resolveStartSemester(program, value, batch, today = new Date()) {
+  const current = studentSemesterOn(batch, today);
+  const parsed = parseStartSemester(value, batch);
+  if (parsed.error) return { error: parsed.error };
+  if (parsed.semester) return { semester: parsed.semester, entered: true, current };
+  if (current && current > LAST_SEMESTER) {
+    return { error: `The student is past Semester ${LAST_SEMESTER} (batch ${batch}), so enter the semester the project started in.` };
+  }
+  return { semester: current || null, entered: false, current };
 }

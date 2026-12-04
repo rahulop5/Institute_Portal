@@ -6,9 +6,6 @@ import APEvaluation from "../models/APEvaluation.js";
 import Faculty from "../models/Faculty.js";
 import { findOpenEnrollment, reviewFor } from "./enrollmentController.js";
 import Student from "../models/feedback/Student.js";
-import ProgramChangeRequest from "../models/ProgramChangeRequest.js";
-import { MAX_AP_TEAM, apTeamBlock, resolveTeammates, teamInvitesFor, addTeammateProblem, respondToInvite } from "./apTeamController.js";
-import { notifyProgramChangeReceived } from "../utils/programChangeMailer.js";
 
 // Max evaluations for AP: 1 semester × 2 evals = 2
 const AP_MAX_EVALUATIONS = 2;
@@ -35,8 +32,7 @@ export const getAPDashboard = async (req, res) => {
             .populate({
                  path: 'requests.faculty',
                  select: 'name email dept' 
-            })
-            .populate({ path: 'requests.teammates', select: 'name email rollNumber' });
+            });
 
         // 3. Scenario A: Student is already in a Project
         if (apUser && apUser.project) {
@@ -111,18 +107,7 @@ export const getAPDashboard = async (req, res) => {
                     evaluations: formattedEvaluations,
                     startSemester: projectStartSemester(student.batch, project, evaluations),
                     latestUpdates: (projectPopulated.updates || []).sort((a, b) => new Date(b.time) - new Date(a.time)),
-                    evaluationConfig: projectPopulated.evaluationConfig,
-                    // Adding a teammate after approval (before the first evaluation).
-                    maxTeam: MAX_AP_TEAM,
-                    addTeammateProblem: await addTeammateProblem(projectPopulated),
-                    teamRequest: await (async () => {
-                        const open = await ProgramChangeRequest.findOne({ type: "team_add", project: project._id, status: { $in: ["pending_faculty", "pending_ugprojects", "pending_assistantdean"] } })
-                            .populate("newMember", "name email")
-                            .populate("student", "name");
-                        return open
-                            ? { _id: open._id, status: open.status, newMember: open.newMember ? { name: open.newMember.name, email: open.newMember.email } : null, requestedBy: open.student?.name, mine: open.student?._id?.equals(student._id) }
-                            : null;
-                    })()
+                    evaluationConfig: projectPopulated.evaluationConfig
                 }
             });
         }
@@ -166,10 +151,7 @@ export const getAPDashboard = async (req, res) => {
             message: "Select a faculty and propose your project",
             faculty: formattedFaculty,
             review: await reviewFor(student._id, ["ap"]),
-            myRequests: myRequests,
-            // Proposals by others that list this student as a teammate.
-            teamInvites: await teamInvitesFor(student._id),
-            maxTeam: MAX_AP_TEAM
+            myRequests: myRequests
         });
 
     } catch (err) {
@@ -209,14 +191,6 @@ export const requestFaculty = async (req, res) => {
         if (await findOpenEnrollment(student._id, ["ap"])) {
             return res.status(400).json({ message: "A proposal of yours is already under review. Withdraw it first to propose another." });
         }
-        // On someone else's team proposal (or waiting to join a team) already.
-        const selfBlock = await apTeamBlock(student._id);
-        if (selfBlock) return res.status(400).json({ message: `You ${selfBlock.replace(/^is /, "are ")}.` });
-
-        // Optional teammates, by email.
-        const team = await resolveTeammates(req.body.teammates, student);
-        if (team.error) return res.status(400).json({ message: team.error });
-        const teammates = team.students.map((s) => s._id);
 
         // Check duplicate request to same faculty
         const existingReq = apUser.requests.find(r => 
@@ -231,7 +205,6 @@ export const requestFaculty = async (req, res) => {
             faculty: facultyId,
             proposalTitle,
             proposalText,
-            teammates,
             status: "Pending"
         });
         await apUser.save();
@@ -246,9 +219,6 @@ export const requestFaculty = async (req, res) => {
             student: apUser._id,
             proposalTitle,
             proposalText,
-            teammates,
-            // Each teammate must agree before the faculty member can send it on.
-            acceptedTeammates: [],
             isapproved: false
         });
         await facReqDoc.save();
@@ -319,58 +289,5 @@ export const addUpdatetoAPProject = async (req, res) => {
     } catch (err) {
         console.error(err);
         return res.status(500).json({ message: "Error adding update" });
-    }
-};
-
-// A team member asks to add a teammate after approval, before the first
-// evaluation. It goes to the guide, then UG Projects and the Assistant Dean;
-// the new member joins the project once all three approve.
-export const addTeammate = async (req, res) => {
-    try {
-        const student = await Student.findOne({ email: req.user.email });
-        if (!student) return res.status(404).json({ message: "Student not found" });
-        const apUser = await APRegistration.findOne({ student: student._id });
-        if (!apUser?.project) return res.status(400).json({ message: "You don't have an Additional Project yet" });
-        const project = await AP.findById(apUser.project);
-        if (!project) return res.status(404).json({ message: "Project not found" });
-
-        const problem = await addTeammateProblem(project);
-        if (problem) return res.status(400).json({ message: problem });
-        const team = await resolveTeammates([req.body.email], student, project.students.length);
-        if (team.error) return res.status(400).json({ message: team.error });
-        if (!team.students.length) return res.status(400).json({ message: "Enter your teammate's email" });
-        const [newMember] = team.students;
-
-        const request = await ProgramChangeRequest.create({
-            student: student._id,
-            program: "ap",
-            type: "team_add",
-            project: project._id,
-            projectModel: "AP",
-            guide: project.guide,
-            newMember: newMember._id,
-            reason: `Add ${newMember.name} to the team`,
-            // Waits for the new member to agree before it reaches the guide.
-            status: "pending_member",
-            history: [{ role: "Student", email: student.email, action: "submitted" }],
-        });
-        return res.status(201).json({ message: `Sent to ${newMember.email}. Once they accept, it goes to your guide.` });
-    } catch (err) {
-        console.error(err);
-        return res.status(500).json({ message: "Error requesting a teammate" });
-    }
-};
-
-// The invited student accepts or declines being on someone's AP team.
-export const respondInvite = async (req, res) => {
-    try {
-        const student = await Student.findOne({ email: req.user.email });
-        if (!student) return res.status(404).json({ message: "Student not found" });
-        const result = await respondToInvite(student, req.body);
-        if (result.sentOn) notifyProgramChangeReceived(result.request, "pending_faculty");
-        return res.status(result.status).json({ message: result.message });
-    } catch (err) {
-        console.error(err);
-        return res.status(500).json({ message: "Error answering the invitation" });
     }
 };
