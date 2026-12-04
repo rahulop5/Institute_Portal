@@ -1,5 +1,7 @@
 // Must stay the first import: registers the query guard before any model is compiled.
 import "./utils/queryGuard.js";
+// Load .env before any module reads process.env at import time (rateLimits.js reads TRUST_PROXY).
+import "dotenv/config";
 import express from "express";
 import connectDB from "./config/db.js";
 import env from "dotenv";
@@ -44,6 +46,12 @@ app.use(express.urlencoded({extended: false, limit: "100kb"}));
 // Rejects MongoDB operators ("$ne", "$gte", ...) and dotted paths smuggled in as request keys.
 app.use(rejectOperators);
 env.config();
+// Behind nginx without TRUST_PROXY, a client can add its own X-Forwarded-For header and skip the
+// per-IP login/OTP limits (see utils/rateLimits.js). Set TRUST_PROXY=1 and have nginx overwrite
+// the header: proxy_set_header X-Forwarded-For $remote_addr;
+if (process.env.NODE_ENV === "production" && !process.env.TRUST_PROXY) {
+    console.warn("WARNING: TRUST_PROXY is not set. Per-IP login limits can be bypassed behind a proxy.");
+}
 connectDB();
 
 app.use("/auth", authRoutes);
@@ -77,6 +85,7 @@ app.use("/student/feedback", feedbackstudentRoutes);
 app.use("/faculty/feedback", feedbackfacultyRoutes);
 app.use("/puser/feedback", feedbackadminRoutes);
 app.use("/questions", questionsRoutes);
+
 
 
 app.get("/test", (req, res)=>{

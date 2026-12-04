@@ -8,6 +8,7 @@ import BTP from "../models/BTP.js";
 import BTPEvaluation from "../models/BTPEvaluation.js";
 import BTPRegistration from "../models/BTPRegistration.js";
 import HonorsRegistration from "../models/HonorsRegistration.js";
+import { evaluationsForEvaluator } from "../utils/evaluationPrivacy.js";
 
 // BTP runs over 2 fixed semesters; how many evaluations happen within each
 // semester (and how many marks each is worth) is configurable per project
@@ -668,7 +669,7 @@ export const viewProjectEvaluator = async (req, res) => {
                  status: project.status,
                  students: project.students.map(s => s.student?.student),
                  evaluators: project.evaluators.map(e => e.evaluator),
-                 evaluations: evaluations,
+                 evaluations: evaluationsForEvaluator(evaluations, user._id),
                  updates: project.updates,
                  evaluationConfig: project.evaluationConfig,
                  startSemester: projectStartSemester(project.students[0]?.student?.student?.batch, project, evaluations)

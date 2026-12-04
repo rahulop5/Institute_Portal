@@ -214,7 +214,17 @@ export const requestTopic = async (req, res) => {
             return res.status(400).json({ message: "Already requested this topic" });
         }
 
-        // 5. Add Request
+        // 5. Check the topic exists and is visible to this student (another student's
+        // private proposal is not), before anything is saved.
+        const topicDoc = await BTPTopic.findById(topicDocId);
+        if (!topicDoc) return res.status(404).json({ message: "Topic document not found" });
+
+        const subTopic = topicDoc.topics.id(topicId);
+        if (!subTopic || !visibleTopics(topicDoc, btpUser).some((t) => t._id.equals(subTopic._id))) {
+            return res.status(404).json({ message: "Specific topic not found" });
+        }
+
+        // 6. Add Request
         btpUser.requests.push({
             topic: topicDocId,
             subTopicId: topicId,
@@ -224,12 +234,7 @@ export const requestTopic = async (req, res) => {
         });
         await btpUser.save();
 
-        // 6. Update BTPTopic
-        const topicDoc = await BTPTopic.findById(topicDocId);
-        if (!topicDoc) return res.status(404).json({ message: "Topic document not found" });
-
-        const subTopic = topicDoc.topics.id(topicId);
-        if (!subTopic) return res.status(404).json({ message: "Specific topic not found" });
+        // 7. Update BTPTopic
 
         topicDoc.requests.push({
             student: btpUser._id,

@@ -29,6 +29,9 @@ const PROGRAM_LABELS = { btp: "BTP", honors: "Honors", ap: "Additional Project" 
 const DEFAULT_EVALUATION_CONFIG = [{ maxMarks: 50 }, { maxMarks: 50 }];
 
 const OPEN_STATUSES = ["pending_ugprojects", "pending_assistantdean", "pending_faculty"];
+// What the student who made a request sees as still open (and can withdraw): also an AP
+// team_add still waiting for the invited student to accept.
+const STUDENT_OPEN_STATUSES = [...OPEN_STATUSES, "pending_member"];
 // Adding an Additional Project teammate: the guide first, then UG Projects and
 // the Assistant Dean, whose approval puts the new member on the project.
 const TEAM_ADD_NEXT = { pending_faculty: "pending_ugprojects", pending_ugprojects: "pending_assistantdean", pending_assistantdean: "approved" };
@@ -160,6 +163,15 @@ function formatRequest(request) {
   };
 }
 
+// What a student sees of a request: the same fields, but the reviewers in its history are
+// named only by role, so staff email addresses don't reach students.
+function formatRequestForStudent(request) {
+  return {
+    ...formatRequest(request),
+    history: (request.history || []).map((h) => ({ role: h.role, action: h.action, remark: h.remark, at: h.at })),
+  };
+}
+
 function populateRequest(query) {
   return query
     .populate("student", "name email rollNumber")
@@ -208,7 +220,7 @@ export const getStudentProgramChange = async (req, res) => {
     const enrollments = await findEnrollments(student._id);
     // Topic requests on their way to becoming a project show on the BTP / Honors pages instead.
     const requests = await populateRequest(ProgramChangeRequest.find({ student: student._id, type: { $ne: "enrollment" } }).sort({ createdAt: -1 }));
-    const openRequests = requests.filter((r) => OPEN_STATUSES.includes(r.status));
+    const openRequests = requests.filter((r) => STUDENT_OPEN_STATUSES.includes(r.status));
     // Topic changes wait on the guide alongside any other request.
     const isTopicChange = (r) => r.type === "topic_change";
 
@@ -233,15 +245,15 @@ export const getStudentProgramChange = async (req, res) => {
             }
             return { ...context, ...options };
           })()),
-          openRequest: openRequest ? formatRequest(openRequest) : null,
-          pendingTopicChange: pendingTopicChange ? formatRequest(pendingTopicChange) : null,
+          openRequest: openRequest ? formatRequestForStudent(openRequest) : null,
+          pendingTopicChange: pendingTopicChange ? formatRequestForStudent(pendingTopicChange) : null,
         };
       })
     );
 
     return res.status(200).json({
       programs,
-      pastRequests: requests.filter((r) => !openRequests.includes(r)).map(formatRequest),
+      pastRequests: requests.filter((r) => !openRequests.includes(r)).map(formatRequestForStudent),
     });
   } catch (err) {
     console.error(err);
@@ -331,7 +343,7 @@ export const withdrawProgramChangeRequest = async (req, res) => {
     if (!student) return res.status(404).json({ message: "Student not found" });
 
     const request = await ProgramChangeRequest.findOneAndUpdate(
-      { _id: requestId, student: student._id, status: { $in: OPEN_STATUSES } },
+      { _id: requestId, student: student._id, status: { $in: STUDENT_OPEN_STATUSES } },
       {
         $set: { status: "withdrawn" },
         $push: { history: { role: "Student", email: req.user.email, action: "withdrawn" } },

@@ -10,7 +10,7 @@ import APEvaluation from "../models/APEvaluation.js";
 import APRegistration from "../models/APRegistration.js";
 import APFacultyRequest from "../models/APFacultyRequest.js";
 import ProgramChangeRequest from "../models/ProgramChangeRequest.js";
-import { normEmail } from "../utils/security.js";
+import { normEmail, oid } from "../utils/security.js";
 import { studentSemesterOn, startWindowProblem } from "../utils/semesterUtils.js";
 
 // The proposer plus up to two teammates.
@@ -45,12 +45,13 @@ export async function resolveTeammates(rawEmails, self, existing = 1) {
   if (existing + emails.length > MAX_AP_TEAM) return { error: `A team can have at most ${MAX_AP_TEAM} students.` };
   const students = [];
   for (const email of emails) {
+    // One answer whether the email has no account or the student can't join, so this can't be
+    // used to look up who is a student or what they are doing.
+    const unavailable = { error: `${email} can't be added. Check the address with your teammate; they may not be able to join an Additional Project right now.` };
     const student = await Student.findOne({ email });
-    if (!student) return { error: `No student account found for ${email}.` };
-    const windowProblem = startWindowProblem("ap", studentSemesterOn(student.batch, new Date()));
-    if (windowProblem) return { error: `${student.name} can't take an Additional Project now: ${windowProblem}` };
-    const block = await apTeamBlock(student._id);
-    if (block) return { error: `${student.name} ${block}.` };
+    if (!student) return unavailable;
+    if (startWindowProblem("ap", studentSemesterOn(student.batch, new Date()))) return unavailable;
+    if (await apTeamBlock(student._id)) return unavailable;
     students.push(student);
   }
   return { students };
@@ -58,14 +59,19 @@ export async function resolveTeammates(rawEmails, self, existing = 1) {
 
 const person = (s) => (s ? { _id: s._id, name: s.name, email: s.email, rollNumber: s.rollNumber } : null);
 
-// Proposals and requests under review that list this student as a teammate,
-// for their own Additional Project page.
+// Proposals and requests that list this student as a teammate, for their own
+// Additional Project page. `respond` says what to send to accept or decline;
+// it is null once they have accepted (or for a proposal already under review).
 export async function teamInvitesFor(studentId) {
-  const [inboxes, reviews] = await Promise.all([
+  const [inboxes, reviews, adds] = await Promise.all([
     APFacultyRequest.find({ requests: { $elemMatch: { teammates: studentId, forwarded: { $ne: true } } } }).populate("faculty", "name"),
     ProgramChangeRequest.find({ type: "enrollment", program: "ap", status: { $in: OPEN }, "enrollment.teammates": studentId })
       .populate("student", "name email")
       .populate("guide", "name"),
+    ProgramChangeRequest.find({ type: "team_add", program: "ap", status: "pending_member", newMember: studentId })
+      .populate("student", "name email")
+      .populate("guide", "name")
+      .populate("project", "name"),
   ]);
   const leads = await APRegistration.find({ _id: { $in: inboxes.flatMap((d) => d.requests.map((r) => r.student)) } }).populate("student", "name email");
   const leadOf = new Map(leads.map((r) => [String(r._id), r.student]));
@@ -73,10 +79,72 @@ export async function teamInvitesFor(studentId) {
     ...inboxes.flatMap((doc) =>
       doc.requests
         .filter((r) => !r.forwarded && r.teammates?.some((t) => t.equals(studentId)))
-        .map((r) => ({ lead: person(leadOf.get(String(r.student))), title: r.proposalTitle, faculty: doc.faculty?.name, status: "with_faculty" }))
+        .map((r) => {
+          const accepted = !r.acceptedTeammates || r.acceptedTeammates.some((t) => t.equals(studentId));
+          return {
+            lead: person(leadOf.get(String(r.student))), title: r.proposalTitle, faculty: doc.faculty?.name,
+            status: accepted ? "with_faculty" : "awaiting_you",
+            respond: accepted ? null : { kind: "proposal", facultyId: doc.faculty?._id, leadId: r.student },
+          };
+        })
     ),
-    ...reviews.map((r) => ({ lead: person(r.student), title: r.enrollment?.topicName, faculty: r.guide?.name, status: r.status })),
+    ...reviews.map((r) => ({ lead: person(r.student), title: r.enrollment?.topicName, faculty: r.guide?.name, status: r.status, respond: null })),
+    ...adds.map((r) => ({
+      lead: person(r.student), title: r.project?.name, faculty: r.guide?.name, status: "awaiting_you",
+      respond: { kind: "team_add", requestId: r._id },
+    })),
   ];
+}
+
+// The invited student accepts or declines. Returns { status, message }.
+// Declining a proposal takes them off it; declining a team_add closes it.
+// Accepting a team_add sends it on to the guide.
+export async function respondToInvite(student, body) {
+  const accept = body?.accept === true;
+  if (body?.accept !== true && body?.accept !== false) return { status: 400, message: "Say whether you accept" };
+
+  if (body.kind === "team_add") {
+    const requestId = oid(body.requestId);
+    if (!requestId) return { status: 400, message: "Invalid request" };
+    const request = await ProgramChangeRequest.findOne({ _id: requestId, type: "team_add", status: "pending_member", newMember: student._id });
+    if (!request) return { status: 404, message: "Invitation not found" };
+    if (accept) {
+      const block = await apTeamBlock(student._id);
+      if (block) return { status: 400, message: `You ${block.replace(/^is /, "are ")}.` };
+      request.status = "pending_faculty";
+    } else {
+      request.status = "rejected";
+    }
+    request.history.push({ role: "Student", email: student.email, action: accept ? "approved" : "rejected", remark: accept ? "Agreed to join" : "Declined to join" });
+    await request.save();
+    return { status: 200, message: accept ? "Accepted. Your request now goes to the guide." : "Invitation declined", request, sentOn: accept };
+  }
+
+  if (body.kind === "proposal") {
+    const facultyId = oid(body.facultyId);
+    const leadId = oid(body.leadId);
+    if (!facultyId || !leadId) return { status: 400, message: "Invalid request" };
+    const match = { faculty: facultyId, requests: { $elemMatch: { student: leadId, teammates: student._id, forwarded: { $ne: true } } } };
+    if (accept) {
+      const block = await apTeamBlock(student._id);
+      if (block) return { status: 400, message: `You ${block.replace(/^is /, "are ")}.` };
+      const r = await APFacultyRequest.updateOne(match, { $addToSet: { "requests.$[r].acceptedTeammates": student._id } }, { arrayFilters: [{ "r.student": leadId }] });
+      if (!r.matchedCount) return { status: 404, message: "Invitation not found" };
+      return { status: 200, message: "Accepted. The faculty member can send the proposal on once everyone has agreed." };
+    }
+    const r = await APFacultyRequest.updateOne(match, {
+      $pull: { "requests.$[r].teammates": student._id, "requests.$[r].acceptedTeammates": student._id },
+    }, { arrayFilters: [{ "r.student": leadId }] });
+    if (!r.matchedCount) return { status: 404, message: "Invitation not found" };
+    // Keep the proposer's own copy of the proposal in step.
+    await APRegistration.updateOne(
+      { _id: leadId },
+      { $pull: { "requests.$[r].teammates": student._id } },
+      { arrayFilters: [{ "r.faculty": facultyId }] }
+    );
+    return { status: 200, message: "Invitation declined. You've been taken off the proposal." };
+  }
+  return { status: 400, message: "Invalid request" };
 }
 
 // Team members as people, for pages.
@@ -112,7 +180,7 @@ export async function addTeammateProblem(project) {
   if (project.status !== "active") return "Teammates can only be added to a project in progress.";
   if (await APEvaluation.exists({ projectRef: project._id })) return "Teammates can only be added before the first evaluation.";
   if (project.students.length >= MAX_AP_TEAM) return `A team can have at most ${MAX_AP_TEAM} students.`;
-  if (await ProgramChangeRequest.exists({ type: "team_add", project: project._id, status: { $in: OPEN } }))
+  if (await ProgramChangeRequest.exists({ type: "team_add", project: project._id, status: { $in: [...OPEN, "pending_member"] } }))
     return "A teammate request for this project is already under review.";
   return null;
 }

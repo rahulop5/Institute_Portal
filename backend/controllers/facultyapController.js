@@ -6,6 +6,7 @@ import APFacultyRequest from "../models/APFacultyRequest.js";
 import AP from "../models/AP.js";
 import APEvaluation from "../models/APEvaluation.js";
 import APRegistration from "../models/APRegistration.js";
+import { evaluationsForEvaluator } from "../utils/evaluationPrivacy.js";
 
 // AP runs over 1 fixed semester; how many evaluations happen within it (and
 // how many marks each is worth) is configurable per project via
@@ -602,7 +603,7 @@ export const viewAPProjectEvaluator = async (req, res) => {
                  // regId links each member to their own marks in every evaluation.
                  students: project.students.map(s => s.student?.student ? { ...s.student.student.toObject(), regId: s.student._id } : null).filter(Boolean),
                  evaluators: project.evaluators.map(e => e.evaluator),
-                 evaluations: evaluations,
+                 evaluations: evaluationsForEvaluator(evaluations, user._id),
                  updates: project.updates,
                  evaluationConfig: project.evaluationConfig,
                  startSemester: projectStartSemester(project.students[0]?.student?.student?.batch, project, evaluations)

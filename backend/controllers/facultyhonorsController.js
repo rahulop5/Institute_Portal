@@ -8,6 +8,7 @@ import Honors from "../models/Honors.js";
 import HonorsEvaluation from "../models/HonorsEvaluation.js";
 import HonorsRegistration from "../models/HonorsRegistration.js";
 import BTPRegistration from "../models/BTPRegistration.js";
+import { evaluationsForEvaluator } from "../utils/evaluationPrivacy.js";
 
 // Honors runs over 4 fixed semesters; how many evaluations happen within
 // each semester (and how many marks each is worth) is configurable per
@@ -653,7 +654,7 @@ export const viewHonorsProjectEvaluator = async (req, res) => {
                  status: project.status,
                  students: project.students.map(s => s.student?.student),
                  evaluators: project.evaluators.map(e => e.evaluator),
-                 evaluations: evaluations,
+                 evaluations: evaluationsForEvaluator(evaluations, user._id),
                  updates: project.updates,
                  evaluationConfig: project.evaluationConfig,
                  startSemester: projectStartSemester(project.students[0]?.student?.student?.batch, project, evaluations)

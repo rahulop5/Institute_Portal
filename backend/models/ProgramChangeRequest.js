@@ -55,7 +55,9 @@ const programChangeRequestSchema = new mongoose.Schema(
     reason: { type: String, required: true },
     status: {
       type: String,
-      enum: ["pending_ugprojects", "pending_assistantdean", "pending_faculty", "approved", "rejected", "withdrawn"],
+      // pending_member: an AP "team_add" waiting for the named student to agree before it
+      // reaches the guide. It doesn't block that student from anything until they accept.
+      enum: ["pending_member", "pending_ugprojects", "pending_assistantdean", "pending_faculty", "approved", "rejected", "withdrawn"],
       default: "pending_ugprojects",
     },
     history: [

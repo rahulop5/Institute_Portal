@@ -668,3 +668,66 @@ User asked to flip who owns the meeting's purpose (faculty sets the title; the s
 **Verified**: `backend/_sectest.mjs` (82 attack/flow checks; 39/70 passed on the old code, 81/81 now) against a local backend on `clgproject_test`; endpoint crawl for every role (no regressions); live BTP evaluation round (15/15); scramble script on test + prod copy; frontend `vite build`. Test DB got the 17 feedback questions copied from the prod copy.
 
 **Not verified**: UI not clicked through (Chrome extension not connected); CSP only reviewed, not tested on Vercel.
+
+## Round 25 — Staff can edit and delete faculty; Edit on the course list (2026-11-24)
+
+**Ask:** the staff account could only *add* courses and faculty; it should also edit and delete them.
+
+**Found:** courses already had staff-only delete (course list) and edit (course detail page only — easy to miss). Faculty had no edit or delete at all.
+
+**Built:**
+- Backend (`feedbackadminController.js`, `feedbackadminRoutes.js`), both behind `requireRecordManagerMiddleware` (staff + super-admins):
+  - `POST /puser/feedback/updateFaculty` — name, email, employee no., department. Checks own-department scope (old and new dept), unique email (against Faculty *and* User) and emp_no, then updates Faculty and the linked User login in one transaction.
+  - `DELETE /puser/feedback/deletefaculty?facultyId=` — only for faculty nothing refers to (user's decision). `facultyUsage()` counts every reference (courses/coordinator, feedback scores and forms, BTP/Honors/AP guide + evaluators, panel evaluations, topic lists, AP requests, meetings, program-change requests, grade sheets/versions/entries/corrections). Any hit → 409 "still linked to …, edit their details instead". Otherwise deletes Faculty + User.
+  - Faculty dashboard rows now include `empNo`.
+- Frontend (`feedback_frontend`): Edit / Delete on each faculty row for `canManage` (new `EditFacultyModal.jsx`, list refreshes for the selected semester); Edit next to Delete on the course list, opening the course page in edit mode (`?edit=1`).
+- New seed `backend/_createdevstaff.mjs` → `dev.staff@iiits.in` staff admin in **clgproject_test** (there was no staff account there).
+
+**Verified (backend on 4100, clgproject_test):** 15 API checks pass — edit saves and the User row follows; duplicate email / emp_no / another user's email / bad dept / array id refused; non-staff admin gets 403 on both; faculty with a course and the demo BTP guide refused with a clear reason; unused faculty and their logins deleted, nothing left behind. `_sectest.mjs` 83/83. Frontend builds; lint clean apart from a pre-existing warning. **Not yet clicked through in the browser** — the backend on 4000 is still running the old code and needs a restart.
+
+## Round 26 — Adversarial data-leak review (2026-11-28/29)
+
+Prompted by students asking whether faculty feedback is anonymous. Reviewed every route for leaks to app users, holders of leaked credentials, and insiders. Already solid from Round 24: every route needs a role JWT, faculty only read their own `Analytics`, no mass assignment, populates select limited fields, no secrets in the frontend bundle, `.env` never committed. **User decisions:** prod is AWS EC2 + nginx; **old feedback data is never modified**; new feedback keeps the student link (protected by locking down DB access, not code).
+
+**Fixed (backend):**
+- **Dev accounts in prod**: `dev.dean@iiits.in` (a Dean: every department's feedback results) is in prod. All 15 `_createdev*.mjs` hardcoded `dbName: "clgproject"`; they now refuse unless `MONGO_DB_NAME` is set and isn't `clgproject`. New `_removedevaccounts.mjs` (dry run by default, `--apply` to delete; only `dev.*`/`demo.*` login + admin rows) for the user to run on prod.
+- **Super-admin list** (`prod.admin@iiits.in`) moved from code to `SUPER_ADMIN_EMAILS` env var.
+- **TRUST_PROXY in .env was ignored**: `rateLimits.js` read it before dotenv loaded, so per-IP login/OTP limits stayed bypassable with a fake `X-Forwarded-For`. `index.js` now imports `dotenv/config` second; warns at startup if `NODE_ENV=production` without `TRUST_PROXY`. New `backend/.env.example` documents it.
+- **Admin student list** (`/puser/feedback/dashboard/students`) was institute-wide for any admin; now limited to the admin's departments (Dean/super-admins still see all).
+- **AP teams needed no consent**: anyone could put any student on their team (blocking them from other APs, enrolling them on approval). Proposals now carry `acceptedTeammates`; the faculty can't forward until everyone accepted. `team_add` requests start as new status `pending_member`, hidden from the guide until the new member accepts. New `POST /student/ap/respondinvite`; frontend "Team invitations" panel (the dashboard already sent `teamInvites` but nothing showed them). Teammate lookup gives one answer for unknown and unavailable emails (no email→name lookup). Old proposals/requests count as accepted.
+- **Panel evaluators saw the guide's and other evaluators' marks before release**: `utils/evaluationPrivacy.js` gives evaluators only their own entry in unreleased rounds (BTP/Honors/AP).
+- **AP teammates could edit/delete each other's updates**: new optional `author`; only the author can change it (older updates unchanged).
+- **Hidden topics could be requested by id**: `requestTopic` (BTP/Honors) now applies `visibleTopics` and checks the topic before saving anything.
+- **Students saw reviewer staff emails** in program-change history: student endpoint strips them.
+
+**Verified (backend on 4000, clgproject_test, TRUST_PROXY=1):** `_sectest.mjs` **101/101** (83 existing + 18 new section E checks: consent flow, impersonated accept/decline, lookup uniformity, guide queue hiding, author-only edits, evaluator redaction, hidden topic, history emails, department scope, dev-script guard). Clicked through as `demo.anon2`: invitation shows, Accept → toast → "You accepted · under review". Frontend lint clean.
+
+**User to do on prod (nothing changed by me):** run `_removedevaccounts.mjs` (dry run, then `--apply`); set `TRUST_PROXY=1`, `NODE_ENV=production`, `SUPER_ADMIN_EMAILS` in the EC2 `.env` and nginx `proxy_set_header X-Forwarded-For $remote_addr;`; Atlas: IP allowlist = EC2 Elastic IP only, rotate DB password, delete unused DB users, Access Manager = the two of you with 2FA; EC2: `chmod 600 .env`, only your SSH keys, port 3000 not public.
+
+## Round 27 — Feedback report download, Excel and PDF (2026-12-04)
+
+**Request:** each faculty member can download their own feedback as Excel or PDF; the head can download all faculty together or one at a time.
+
+**Built:**
+- Backend (read-only, no model changes): `utils/feedbackReport.js` builds the report JSON (per course: average, responses/enrolled, Q1–Q15 with question text and avg/min/max/count, every comment with the writer's average rating, shuffled as on screen).
+  - `GET /faculty/feedback/report?semester=`: the logged-in faculty member's own report.
+  - `GET /puser/feedback/report/faculty?facultyId=&semester=`: one faculty member, using the same scope check as `viewFaculty`, run before any feedback is loaded.
+  - `GET /puser/feedback/report/all?semester=`: every faculty member in the admin's scope who taught that semester. The scope is the same as the Faculty tab (main's HOD rule: HODs get their own department's faculty with every course those faculty teach). Staff get 403, and a bad semester gets 400.
+  - The scope lookup moved into `facultyInScope()`, which `adminDashboardFaculty` now uses too.
+- Frontend: files are built in the browser. `reportExport.js` produces Excel through `xlsx` (sheets Faculty / Courses / Questions / Comments) and PDF through the new `jspdf` + `jspdf-autotable` dependencies (all-faculty: a summary page, then one section per faculty member). The `DownloadReportButtons` component appears on the faculty dashboard and the admin faculty detail page ("Download report"), and in the admin Faculty tab ("Download all", hidden for staff).
+
+**Verified:** on `clgproject_prodcopy` for M26:
+- Dean "all" = 52 faculty across 3 departments.
+- CSE HOD "all" = 24 faculty, all CSE, which matches the Faculty tab.
+- Staff: 403. HOD requesting an out-of-scope faculty member: 403.
+- Course numbers match `viewCourseStatistics`.
+- In the browser: the all-faculty Excel has 52/85/1275/42 rows, and the all-faculty PDF is 86 pages. The single-faculty Excel and PDF download from the detail page.
+- `_sectest.mjs` on the push branch (without course grades, HIDE_PROGRAMS=false locally): 62 passed, 0 failed.
+
+**Push (2026-12-04):** course grades is on hold, so Rounds 24–27 went up without it: a branch from `main` + `program-workflows` + the non-grades work. Grade routes, models, the AcademicOffice role and the grade checks in delete-faculty/student were left out.
+
+**Follow-up (same day):** the separate Excel/PDF buttons were replaced by one "Export ▾" menu (`styles/ExportMenu.module.css`), placed beside the page title on the faculty dashboard and detail page, and as "Export all" next to the semester picker on the admin Faculty tab.
+
+**Notes:**
+- A faculty member's overall average counts courses with 0 responses as 0. This is the same as the on-screen dashboard, so the numbers match.
+- PDF uses the built-in Latin fonts, so comments written in non-Latin scripts would not render in the PDF. They are intact in Excel.

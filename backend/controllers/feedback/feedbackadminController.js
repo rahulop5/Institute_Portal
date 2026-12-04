@@ -12,8 +12,24 @@ import Question from "../../models/feedback/Question.js";
 import Analytics from "../../models/feedback/Analytics.js";
 import Feedback from "../../models/feedback/Feedback.js";
 import Admin from "../../models/Admin.js";
-import { getCurrentSemester, getPreviousSemester, sortSemestersDesc, pickFacultySemester } from "../../utils/semesterUtils.js";
-import { canManageRecords } from "../authController.js";
+import BTP from "../../models/BTP.js";
+import Honors from "../../models/Honors.js";
+import AP from "../../models/AP.js";
+import BTPEvaluation from "../../models/BTPEvaluation.js";
+import HonorsEvaluation from "../../models/HonorsEvaluation.js";
+import APEvaluation from "../../models/APEvaluation.js";
+import BTPTopic from "../../models/BTPTopic.js";
+import HonorsTopic from "../../models/HonorsTopic.js";
+import APFacultyRequest from "../../models/APFacultyRequest.js";
+import APRegistration from "../../models/APRegistration.js";
+import MeetingSlot from "../../models/MeetingSlot.js";
+import MeetingRequestLog from "../../models/MeetingRequestLog.js";
+import ProgramChangeRequest from "../../models/ProgramChangeRequest.js";
+import BTPRegistration from "../../models/BTPRegistration.js";
+import HonorsRegistration from "../../models/HonorsRegistration.js";
+import { getCurrentSemester, getPreviousSemester, sortSemestersDesc, pickFacultySemester, isValidSemesterCode } from "../../utils/semesterUtils.js";
+import { loadReportAnalytics, enrollmentCounts, reportCourses, buildFacultyReport } from "../../utils/feedbackReport.js";
+import { canManageRecords, canControlFeedback, sendTemporaryStudentPassword } from "../authController.js";
 import FeedbackConfig from "../../models/feedback/FeedbackConfig.js";
 import { protectCourseStats } from "../../utils/feedbackPrivacy.js";
 
@@ -65,6 +81,8 @@ export const adminDashboardStudent = async (req, res) => {
   try {
     const semester = req.query.semester || getCurrentSemester();
 
+    // Students' names, emails and who has submitted are shown only for the admin's own
+    // departments. The Dean and super-admins oversee every department.
     const adminFn = await Admin.findOne({ email: req.user.email }).lean();
     if (!adminFn) {
       return res.status(404).json({ message: "Admin profile not found" });
@@ -131,6 +149,91 @@ export const adminDashboardStudent = async (req, res) => {
   }
 };
 
+// HODs: only faculty of their departments, with every course they teach.
+// Everyone else: faculty of the admin's departments, plus faculty from other
+// departments who teach a course in them this semester (only those courses count).
+async function facultyInScope(adminFn, semester) {
+  const adminDept = adminFn.departments || [];
+  if (isHod(adminFn)) return Faculty.find({ dept: { $in: adminDept } }).lean();
+  const teachingHere = await Course.distinct("faculty", {
+    department: { $in: adminDept },
+    semester,
+  });
+  return Faculty.find({
+    $or: [{ dept: { $in: adminDept } }, { _id: { $in: teachingHere } }],
+  }).lean();
+}
+
+// A department head sees a faculty member from another department only for
+// the courses taught in the head's departments.
+const courseFilterFor = (adminDept, faculty) =>
+  adminDept.includes(faculty.dept) ? () => true : (course) => adminDept.includes(course.department);
+
+// Downloadable feedback report (Excel/PDF are made in the browser).
+// ?facultyId= gives one faculty member; without it, every faculty member in
+// the admin's scope who has a course that semester. Staff never get ratings.
+const feedbackReport = (single) => async (req, res) => {
+  try {
+    const adminFn = await Admin.findOne({ email: req.user.email }).lean();
+    if (!adminFn) {
+      return res.status(404).json({ message: "Admin profile not found" });
+    }
+    if (adminFn.isStaff) {
+      return res.status(403).json({ message: "Access denied: Staff members cannot view faculty ratings." });
+    }
+    const semester = req.query.semester || getCurrentSemester();
+    if (typeof semester !== "string" || !isValidSemesterCode(semester)) {
+      return res.status(400).json({ message: "Invalid semester" });
+    }
+    const adminDept = adminFn.departments || [];
+
+    let faculties;
+    if (single) {
+      const { facultyId } = req.query;
+      if (typeof facultyId !== "string" || !mongoose.isValidObjectId(facultyId)) {
+        return res.status(400).json({ message: "facultyId is required" });
+      }
+      const faculty = await Faculty.findById(facultyId).lean();
+      if (!faculty) {
+        return res.status(404).json({ message: "Faculty not found" });
+      }
+      // Same rule as viewFaculty, checked before any feedback is loaded.
+      // HODs only get faculty of their own departments.
+      if (
+        !adminDept.includes(faculty.dept) &&
+        (isHod(adminFn) ||
+          !(await Course.exists({ faculty: faculty._id, department: { $in: adminDept } })))
+      ) {
+        return res.status(403).json({ message: "Access denied: Faculty belongs to another department" });
+      }
+      faculties = [faculty];
+    } else {
+      faculties = await facultyInScope(adminFn, semester);
+    }
+
+    const analyticsList = await loadReportAnalytics(faculties.map((f) => f._id));
+    const analyticsOf = new Map(analyticsList.map((a) => [a.faculty.toString(), a]));
+    const picked = faculties.map((f) => ({
+      faculty: f,
+      courses: reportCourses(analyticsOf.get(f._id.toString()), semester, courseFilterFor(adminDept, f)),
+    }));
+    const enrolled = await enrollmentCounts(picked.flatMap((p) => p.courses.map((c) => c.course._id)));
+
+    const reports = picked
+      // The all-faculty file lists only faculty with feedback that semester.
+      .filter((p) => single || p.courses.length > 0)
+      .map((p) => buildFacultyReport(p.faculty, p.courses, semester, enrolled))
+      .sort((a, b) => a.faculty.department.localeCompare(b.faculty.department) || a.faculty.name.localeCompare(b.faculty.name));
+
+    return res.status(200).json({ semester, generatedAt: new Date().toISOString(), reports });
+  } catch (err) {
+    console.error("Error building feedback report:", err);
+    return res.status(500).json({ message: "Error building feedback report" });
+  }
+};
+export const facultyFeedbackReportAdmin = feedbackReport(true);
+export const allFacultyFeedbackReport = feedbackReport(false);
+
 export const adminDashboardFaculty = async (req, res) => {
   try {
     // Get logged-in admin details
@@ -144,22 +247,7 @@ export const adminDashboardFaculty = async (req, res) => {
     // Determine semester filter
     const semesterFilter = req.query.semester || getCurrentSemester();
 
-    // HODs: only faculty of their departments, with every course they teach.
-    // Everyone else: faculty of the admin's departments, plus faculty from
-    // other departments who teach a course in them this semester (only those
-    // courses count).
-    let faculties;
-    if (isHod(adminFn)) {
-      faculties = await Faculty.find({ dept: { $in: adminDept } }).lean();
-    } else {
-      const teachingHere = await Course.distinct("faculty", {
-        department: { $in: adminDept },
-        semester: semesterFilter,
-      });
-      faculties = await Faculty.find({
-        $or: [{ dept: { $in: adminDept } }, { _id: { $in: teachingHere } }],
-      }).lean();
-    }
+    const faculties = await facultyInScope(adminFn, semesterFilter);
 
     // Courses each faculty member teaches this semester, for the course and
     // year filters. Faculty from another department only list courses in the
@@ -223,6 +311,7 @@ export const adminDashboardFaculty = async (req, res) => {
           name: faculty.name,
           email: faculty.email,
           department: faculty.dept,
+          empNo: faculty.emp_no,
           outsideDept: !ownDept,
           avgscore: 0,
           impress: 0,
@@ -269,6 +358,7 @@ export const adminDashboardFaculty = async (req, res) => {
         name: faculty.name,
         email: faculty.email,
         department: faculty.dept,
+        empNo: faculty.emp_no,
         outsideDept: !ownDept,
         avgscore: parseFloat(overallAvg.toFixed(2)),
         impress: totalImpressions,
@@ -1259,6 +1349,298 @@ export const addFacultyCSV = async (req, res) => {
   }
 };
 
+const FACULTY_DEPTS = Faculty.schema.path("dept").enumValues;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// Edit one faculty member's details. Their login (User) follows the new
+// name and email. Staff can only touch faculty of their own departments, and
+// can only move them to another of their departments.
+export const updateFaculty = async (req, res) => {
+  const { facultyId } = req.body || {};
+  const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+  const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+  const empNo = typeof req.body?.emp_no === "string" ? req.body.emp_no.trim() : "";
+  const dept = typeof req.body?.dept === "string" ? req.body.dept.trim() : "";
+
+  if (typeof facultyId !== "string" || !mongoose.Types.ObjectId.isValid(facultyId)) {
+    return res.status(400).json({ message: "A valid facultyId is required" });
+  }
+  if (!name || !email || !empNo || !dept) {
+    return res.status(400).json({ message: "Name, email, employee number and department are all required" });
+  }
+  if (!EMAIL_RE.test(email)) {
+    return res.status(400).json({ message: "That email address doesn't look right" });
+  }
+  if (!FACULTY_DEPTS.includes(dept)) {
+    return res.status(400).json({ message: `Department must be one of ${FACULTY_DEPTS.join(", ")}` });
+  }
+
+  let session;
+  try {
+    const faculty = await Faculty.findById(facultyId);
+    if (!faculty) return res.status(404).json({ message: "Faculty not found" });
+
+    const admin = await Admin.findOne({ email: req.user.email });
+    if (!admin?.departments.includes(faculty.dept) || !admin.departments.includes(dept)) {
+      return res.status(403).json({ message: "You can only edit faculty of your own departments" });
+    }
+
+    const [emailFaculty, emailUser, empFaculty] = await Promise.all([
+      Faculty.findOne({ email, _id: { $ne: faculty._id } }).select("_id"),
+      User.findOne({ email, referenceId: { $ne: faculty._id } }).select("_id"),
+      Faculty.findOne({ emp_no: empNo, _id: { $ne: faculty._id } }).select("_id"),
+    ]);
+    if (emailFaculty || emailUser) {
+      return res.status(409).json({ message: `${email} is already used by another account` });
+    }
+    if (empFaculty) {
+      return res.status(409).json({ message: `Employee number ${empNo} is already used by another faculty member` });
+    }
+
+    session = await mongoose.startSession();
+    session.startTransaction();
+    faculty.name = name;
+    faculty.email = email;
+    faculty.emp_no = empNo;
+    faculty.dept = dept;
+    await faculty.save({ session });
+    await User.updateOne(
+      { role: "Faculty", referenceId: faculty._id },
+      { $set: { name, email } },
+      { session }
+    );
+    await session.commitTransaction();
+    session.endSession();
+
+    return res.status(200).json({ message: `Saved ${name}`, faculty: { id: faculty._id, name, email, emp_no: empNo, dept } });
+  } catch (err) {
+    console.error("Error updating faculty:", err);
+    if (session) {
+      await session.abortTransaction().catch(() => {});
+      session.endSession();
+    }
+    if (err?.code === 11000) {
+      return res.status(409).json({ message: "That email or employee number is already in use" });
+    }
+    return res.status(500).json({ message: "Error updating faculty" });
+  }
+};
+
+// Everything that can point at a faculty member, with a readable label.
+// Deleting a faculty member who appears in any of these would leave broken
+// records behind, so delete is only allowed when every count is zero.
+async function facultyUsage(id) {
+  const project = (Model) => Model.countDocuments({ $or: [{ guide: id }, { "evaluators.evaluator": id }] });
+  const checks = [
+    ["course", "courses", Course.countDocuments({ $or: [{ faculty: id }, { coordinator: id }] })],
+    ["feedback score record", "feedback score records", Analytics.countDocuments({ faculty: id })],
+    ["feedback form", "feedback forms", Feedback.countDocuments({ faculty: id })],
+    ["BTP project", "BTP projects", project(BTP)],
+    ["Honors project", "Honors projects", project(Honors)],
+    ["AP project", "AP projects", project(AP)],
+    ["project evaluation", "project evaluations", Promise.all(
+      [BTPEvaluation, HonorsEvaluation, APEvaluation].map((M) => M.countDocuments({ "panelEvaluations.evaluator": id }))
+    ).then((n) => n.reduce((a, b) => a + b, 0))],
+    ["project topic list", "project topic lists", Promise.all(
+      [BTPTopic.countDocuments({ faculty: id }), HonorsTopic.countDocuments({ faculty: id }), APFacultyRequest.countDocuments({ faculty: id })]
+    ).then((n) => n.reduce((a, b) => a + b, 0))],
+    ["AP request", "AP requests", APRegistration.countDocuments({ "requests.faculty": id })],
+    ["meeting record", "meeting records", Promise.all(
+      [MeetingSlot.countDocuments({ faculty: id }), MeetingRequestLog.countDocuments({ faculty: id })]
+    ).then((n) => n.reduce((a, b) => a + b, 0))],
+    ["program change request", "program change requests", ProgramChangeRequest.countDocuments({ $or: [{ guide: id }, { newGuide: id }] })],
+  ];
+  const counts = await Promise.all(checks.map(([, , p]) => p));
+  return checks
+    .map(([one, many], i) => ({ label: counts[i] === 1 ? one : many, count: counts[i] }))
+    .filter((u) => u.count > 0);
+}
+
+// Delete a faculty member and their login - only when nothing refers to them
+// (e.g. someone added by mistake). Otherwise say what they're still linked to.
+export const deleteFaculty = async (req, res) => {
+  const { facultyId } = req.query;
+  if (typeof facultyId !== "string" || !mongoose.Types.ObjectId.isValid(facultyId)) {
+    return res.status(400).json({ message: "A valid facultyId is required" });
+  }
+  let session;
+  try {
+    const faculty = await Faculty.findById(facultyId);
+    if (!faculty) return res.status(404).json({ message: "Faculty not found" });
+
+    const admin = await Admin.findOne({ email: req.user.email });
+    if (!admin?.departments.includes(faculty.dept)) {
+      return res.status(403).json({ message: "You can only delete faculty of your own departments" });
+    }
+
+    const usage = await facultyUsage(faculty._id);
+    if (usage.length) {
+      const list = usage.map((u) => `${u.count} ${u.label}`).join(", ");
+      return res.status(409).json({
+        message: `Can't delete ${faculty.name}: still linked to ${list}. Edit their details instead.`,
+        usage,
+      });
+    }
+
+    session = await mongoose.startSession();
+    session.startTransaction();
+    await Faculty.deleteOne({ _id: faculty._id }, { session });
+    await User.deleteOne({ role: "Faculty", referenceId: faculty._id }, { session });
+    await session.commitTransaction();
+    session.endSession();
+
+    return res.status(200).json({ message: `Deleted ${faculty.name}`, deletedFacultyId: faculty._id });
+  } catch (err) {
+    console.error("Error deleting faculty:", err);
+    if (session) {
+      await session.abortTransaction().catch(() => {});
+      session.endSession();
+    }
+    return res.status(500).json({ message: "Error deleting faculty" });
+  }
+};
+
+const studentDepartmentsFor = (admin) => {
+  const departments = admin?.departments || [];
+  // The MDS department administers both MDS and AI&DS student records.
+  return departments.includes("MDS") ? [...new Set([...departments, "AI&DS"])] : departments;
+};
+
+export const listStudentRecords = async (req, res) => {
+  try {
+    const admin = await Admin.findOne({ email: req.user.email });
+    const departments = studentDepartmentsFor(admin);
+    const search = typeof req.query.search === "string" ? req.query.search.trim().slice(0, 100) : "";
+    const searchPattern = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    const filter = { department: { $in: departments } };
+    if (search) filter.$or = ["name", "email", "rollNumber"].map((field) => ({ [field]: searchPattern }));
+    const pageSize = 50;
+    const requestedPage = Number(req.query.page);
+    const total = await Student.countDocuments(filter);
+    const pageCount = Math.max(1, Math.ceil(total / pageSize));
+    const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? Math.min(requestedPage, pageCount) : 1;
+    const students = await Student.find(filter).select("name email rollNumber batch department")
+      .sort({ rollNumber: 1 }).skip((page - 1) * pageSize).limit(pageSize).lean();
+    return res.json({ students, departments, page, pageCount, total });
+  } catch (err) {
+    console.error("Error listing student records:", err);
+    return res.status(500).json({ message: "Could not load student records" });
+  }
+};
+
+export const updateStudent = async (req, res) => {
+  const { studentId } = req.body || {};
+  const fields = Object.fromEntries(["name", "email", "rollNumber", "department", "batch"].map((key) => [
+    key, typeof req.body?.[key] === "string" ? req.body[key].trim() : "",
+  ]));
+  fields.email = fields.email.toLowerCase();
+  if (typeof studentId !== "string" || !mongoose.isObjectIdOrHexString(studentId) ||
+      !fields.name || !EMAIL_RE.test(fields.email) || !fields.rollNumber || !fields.department ||
+      !/^\d{4}$/.test(fields.batch)) {
+    return res.status(400).json({ message: "Enter a name, valid email, roll number, department and four-digit batch year." });
+  }
+  try {
+    const result = await mongoose.connection.transaction(async (session) => {
+      const student = await Student.findById(studentId).session(session);
+      if (!student) return { status: 404, message: "Student not found" };
+      const departments = studentDepartmentsFor(await Admin.findOne({ email: req.user.email }).session(session));
+      if (!departments.includes(student.department) || !departments.includes(fields.department)) {
+        return { status: 403, message: "You can only edit students in your own departments." };
+      }
+      const duplicate = await Student.exists({
+        _id: { $ne: student._id },
+        $or: [{ email: fields.email }, { rollNumber: fields.rollNumber }],
+      }).session(session);
+      if (duplicate) return { status: 409, message: "That email or roll number is already in use." };
+
+      const login = await User.findOne({ role: "Student", referenceId: student._id }).session(session);
+      if (await User.exists({ email: fields.email, _id: { $ne: login?._id ?? null } }).session(session)) {
+        return { status: 409, message: "That email is already used by another login." };
+      }
+
+      let temporaryPassword;
+      if (login) {
+        if (login.email !== fields.email) {
+          login.passwordChangedAt = new Date();
+          login.resetOtp = undefined;
+          login.resetOtpExpire = undefined;
+          login.lastOtpSentAt = undefined;
+          login.otpAttemptCount = 0;
+          login.otpVerifyAttempts = 0;
+          if (login.mustSetPassword) {
+            temporaryPassword = crypto.randomBytes(24).toString("base64url");
+            login.password = await bcrypt.hash(temporaryPassword, 6);
+          }
+        }
+        login.email = fields.email;
+        login.name = fields.name;
+        await login.save({ session });
+      }
+      student.set(fields);
+      await student.save({ session });
+      return { status: 200, message: "Student details saved.", temporaryPassword };
+    });
+    const { status, message, temporaryPassword } = result;
+    if (status !== 200) return res.status(status).json({ message });
+    if (temporaryPassword) {
+      try {
+        const delivery = await sendTemporaryStudentPassword(fields, temporaryPassword);
+        if (!delivery.accepted?.length) throw new Error("Student email not accepted");
+      } catch {
+        return res.json({ message, warning: "The new email was saved, but the temporary password email could not be sent." });
+      }
+    }
+    return res.json({ message });
+  } catch (err) {
+    if (err?.code === 11000) return res.status(409).json({ message: "That email or roll number is already in use." });
+    console.error("Error updating student:", err);
+    return res.status(500).json({ message: "Could not update student" });
+  }
+};
+
+export const deleteStudent = async (req, res) => {
+  const { studentId } = req.params;
+  if (!mongoose.isObjectIdOrHexString(studentId)) {
+    return res.status(400).json({ message: "A valid student ID is required." });
+  }
+  try {
+    const result = await mongoose.connection.transaction(async (session) => {
+      const student = await Student.findById(studentId).session(session);
+      if (!student) return { status: 404, message: "Student not found" };
+      const departments = studentDepartmentsFor(await Admin.findOne({ email: req.user.email }).session(session));
+      if (!departments.includes(student.department)) {
+        return { status: 403, message: "You can only delete students in your own departments." };
+      }
+      const id = student._id;
+      const references = [
+        [Enrollment, { student: id }, "course enrollments"],
+        [Feedback, { student: id }, "feedback records"],
+        [BTPRegistration, { student: id }, "BTP registrations"],
+        [HonorsRegistration, { student: id }, "Honors registrations"],
+        [APRegistration, { student: id }, "AP registrations"],
+        [MeetingSlot, { requestedBy: id }, "meetings"],
+        [MeetingRequestLog, { student: id }, "meeting requests"],
+        [ProgramChangeRequest, { student: id }, "program change requests"],
+      ];
+      // MongoDB transactions do not support parallel operations on one session.
+      const linked = [];
+      for (const [Model, filter, label] of references) {
+        if (await Model.exists(filter).session(session)) linked.push(label);
+      }
+      if (linked.length) {
+        return { status: 409, message: `This student is still linked to ${linked.join(", ")}. You can edit their details instead.` };
+      }
+      await User.deleteOne({ role: "Student", referenceId: id }, { session });
+      await student.deleteOne({ session });
+      return { status: 200, message: "Student and linked login deleted." };
+    });
+    return res.status(result.status).json({ message: result.message });
+  } catch (err) {
+    console.error("Error deleting student:", err);
+    return res.status(500).json({ message: "Could not delete student" });
+  }
+};
+
 //add students
 export const addStudentsCSV = async (req, res) => {
   let session;
@@ -1300,7 +1682,8 @@ export const addStudentsCSV = async (req, res) => {
         .json({ message: "No valid student data found in CSV" });
     }
     const uploader = await Admin.findOne({ email: req.user.email });
-    const outside = studentsData.filter((st) => !uploader?.departments.includes(st.department));
+    const departments = studentDepartmentsFor(uploader);
+    const outside = studentsData.filter((st) => !departments.includes(st.department));
     if (outside.length) {
       await session.abortTransaction();
       fs.unlink(filePath, () => {});
@@ -1337,11 +1720,15 @@ export const addStudentsCSV = async (req, res) => {
 
     // Create corresponding user accounts
     const users = [];
+    const invitations = [];
     for (const student of createdStudents) {
+      const temporaryPassword = crypto.randomBytes(24).toString("base64url");
+      invitations.push({ student, temporaryPassword });
       users.push({
         name: student.name,
         email: student.email,
-        password: await unusablePassword(), // set by the student via "Forgot password"
+        password: await bcrypt.hash(temporaryPassword, 6),
+        mustSetPassword: true,
         role: "Student",
         referenceId: student._id,
         lastlogin: new Date(),
@@ -1352,6 +1739,23 @@ export const addStudentsCSV = async (req, res) => {
 
     await session.commitTransaction();
     session.endSession();
+    session = undefined;
+
+    // Deliver only after the account exists. Never include the credential in the response.
+    const failedInvitationRollNumbers = [];
+    for (let offset = 0; offset < invitations.length; offset += 8) {
+      const results = await Promise.allSettled(
+        invitations.slice(offset, offset + 8).map(async ({ student, temporaryPassword }) => {
+          const delivery = await sendTemporaryStudentPassword(student, temporaryPassword);
+          if (!delivery.accepted.length) throw new Error("SMTP did not accept the invitation");
+        })
+      );
+      results.forEach((result, index) => {
+        if (result.status === "rejected") {
+          failedInvitationRollNumbers.push(createdStudents[offset + index].rollNumber);
+        }
+      });
+    }
 
     // Cleanup
     fs.unlink(filePath, () => {});
@@ -1360,6 +1764,7 @@ export const addStudentsCSV = async (req, res) => {
       message: `Successfully added ${createdStudents.length} new students.`,
       totalAdded: createdStudents.length,
       skippedExisting: existingStudents.length,
+      failedInvitationRollNumbers,
     });
   } catch (err) {
     console.error("Error adding students:", err);
@@ -1718,6 +2123,7 @@ export const updateCourseDetails = async (req, res) => {
     if (coursetype) course.coursetype = coursetype;
     if (ug) course.ug = ug; // Allow updating UG level if passed
     if (semester) course.semester = semester; // Allow updating Semester if passed
+    await course.validate();
 
 
     // Update faculty if provided
@@ -1780,6 +2186,10 @@ export const updateCourseDetails = async (req, res) => {
 
     return res.status(200).json({ message: "Course details updated successfully", course });
   } catch (err) {
+    if (err?.code === 11000) return res.status(409).json({ message: "That course code is already in use." });
+    if (err?.name === "ValidationError" || err?.name === "CastError") {
+      return res.status(400).json({ message: "Enter valid course details." });
+    }
     console.error("Error updating course details:", err);
     return res.status(500).json({ message: "Server error" });
   }

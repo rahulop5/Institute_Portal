@@ -291,8 +291,12 @@ export const forwardAPRequest = async (req, res) => {
     if (await findOpenEnrollment(studentReg.student, ["ap"])) {
       return res.status(400).json({ message: "This student already has a request under review with another faculty member" });
     }
-    // Every teammate must still be free to join.
+    // Every teammate must have agreed to join (proposals from before acceptance existed have no
+    // acceptedTeammates and count as agreed) and must still be free to join.
     const teammates = request.teammates || [];
+    if (request.acceptedTeammates && teammates.some((t) => !request.acceptedTeammates.some((a) => a.equals(t)))) {
+      return res.status(400).json({ message: "Every teammate has to accept the invitation before you can send this proposal on." });
+    }
     for (const id of teammates) {
       const block = await apTeamBlock(id);
       if (block) {

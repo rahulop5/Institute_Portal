@@ -7,7 +7,7 @@ import Faculty from "../models/Faculty.js";
 import { findOpenEnrollment, reviewFor } from "./enrollmentController.js";
 import Student from "../models/feedback/Student.js";
 import ProgramChangeRequest from "../models/ProgramChangeRequest.js";
-import { MAX_AP_TEAM, apTeamBlock, resolveTeammates, teamInvitesFor, addTeammateProblem } from "./apTeamController.js";
+import { MAX_AP_TEAM, apTeamBlock, resolveTeammates, teamInvitesFor, addTeammateProblem, respondToInvite } from "./apTeamController.js";
 import { notifyProgramChangeReceived } from "../utils/programChangeMailer.js";
 
 // Max evaluations for AP: 1 semester × 2 evals = 2
@@ -247,6 +247,8 @@ export const requestFaculty = async (req, res) => {
             proposalTitle,
             proposalText,
             teammates,
+            // Each teammate must agree before the faculty member can send it on.
+            acceptedTeammates: [],
             isapproved: false
         });
         await facReqDoc.save();
@@ -310,7 +312,7 @@ export const addUpdatetoAPProject = async (req, res) => {
             return res.status(400).json({ message: "This Additional Project has already been completed" });
         }
 
-        project.updates.push({ update, time: new Date() });
+        project.updates.push({ update, time: new Date(), author: student._id });
         await project.save();
 
         return res.status(200).json({ message: "Update added successfully" });
@@ -348,13 +350,27 @@ export const addTeammate = async (req, res) => {
             guide: project.guide,
             newMember: newMember._id,
             reason: `Add ${newMember.name} to the team`,
-            status: "pending_faculty",
+            // Waits for the new member to agree before it reaches the guide.
+            status: "pending_member",
             history: [{ role: "Student", email: student.email, action: "submitted" }],
         });
-        notifyProgramChangeReceived(request, "pending_faculty");
-        return res.status(201).json({ message: "Sent to your guide for approval" });
+        return res.status(201).json({ message: `Sent to ${newMember.email}. Once they accept, it goes to your guide.` });
     } catch (err) {
         console.error(err);
         return res.status(500).json({ message: "Error requesting a teammate" });
+    }
+};
+
+// The invited student accepts or declines being on someone's AP team.
+export const respondInvite = async (req, res) => {
+    try {
+        const student = await Student.findOne({ email: req.user.email });
+        if (!student) return res.status(404).json({ message: "Student not found" });
+        const result = await respondToInvite(student, req.body);
+        if (result.sentOn) notifyProgramChangeReceived(result.request, "pending_faculty");
+        return res.status(result.status).json({ message: result.message });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).json({ message: "Error answering the invitation" });
     }
 };

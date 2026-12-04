@@ -8,6 +8,12 @@ import dotenv from "dotenv";
 import Student from "./models/feedback/Student.js";
 import User from "./models/User.js";
 dotenv.config();
+// Dev/test accounts only: never write them into production.
+const TEST_DB = process.env.MONGO_DB_NAME;
+if (!TEST_DB || TEST_DB === "clgproject") {
+  console.error("Refusing to run: set MONGO_DB_NAME to a test database (never clgproject, which is production).");
+  process.exit(1);
+}
 
 const EMAIL = "dev.honorsstudent2@iiits.in";
 const NAME = "Dev Honors Student 2";
@@ -18,7 +24,7 @@ const RESET = process.argv.includes("--reset");
 
 const password = crypto.randomBytes(9).toString("base64url");
 const uri = (process.env.MONGO_URI || "").trim().replace(/^"|"$/g, "");
-await mongoose.connect(uri, { dbName: "clgproject" });
+await mongoose.connect(uri, { dbName: TEST_DB });
 
 const existingUser = await User.findOne({ email: EMAIL });
 

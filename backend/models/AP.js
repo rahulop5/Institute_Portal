@@ -20,6 +20,8 @@ const apschema = new mongoose.Schema({
             update: { type: String, required: true },
             remark: { type: String, required: false },
             time: { type: Date, required: true },
+            // Who posted it: only they may edit or delete it. Updates from before this field have none.
+            author: { type: mongoose.Schema.Types.ObjectId, ref: "Student", required: false },
         }
     ],
     // "discontinued" = guide stopped guiding before completion (e.g. the
