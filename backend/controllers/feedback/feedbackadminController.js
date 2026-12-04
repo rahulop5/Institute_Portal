@@ -29,7 +29,7 @@ import BTPRegistration from "../../models/BTPRegistration.js";
 import HonorsRegistration from "../../models/HonorsRegistration.js";
 import { getCurrentSemester, getPreviousSemester, sortSemestersDesc, pickFacultySemester, isValidSemesterCode } from "../../utils/semesterUtils.js";
 import { loadReportAnalytics, enrollmentCounts, reportCourses, buildFacultyReport } from "../../utils/feedbackReport.js";
-import { canManageRecords, canControlFeedback, sendTemporaryStudentPassword } from "../authController.js";
+import { canManageRecords, canControlFeedback, sendTemporaryStudentPassword, sendLoginEmailChangedNotice } from "../authController.js";
 import FeedbackConfig from "../../models/feedback/FeedbackConfig.js";
 import { protectCourseStats } from "../../utils/feedbackPrivacy.js";
 
@@ -1351,6 +1351,15 @@ export const addFacultyCSV = async (req, res) => {
 
 const FACULTY_DEPTS = Faculty.schema.path("dept").enumValues;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// Staff may only move a login to an institute address (every login is one).
+const INSTITUTE_EMAIL_RE = /^[^\s@]+@iiits\.in$/;
+const NOT_INSTITUTE = "Use an @iiits.in email address.";
+
+// After staff move a login to a new email, tell the old address (best effort).
+const noticeEmailChange = (oldEmail, newEmail, name) =>
+  sendLoginEmailChangedNotice({ oldEmail, newEmail, name }).catch((err) =>
+    console.error("Could not send the email-change notice:", err?.message)
+  );
 
 // Edit one faculty member's details. Their login (User) follows the new
 // name and email. Staff can only touch faculty of their own departments, and
@@ -1393,6 +1402,11 @@ export const updateFaculty = async (req, res) => {
     if (emailFaculty || emailUser) {
       return res.status(409).json({ message: `${email} is already used by another account` });
     }
+    const oldEmail = faculty.email;
+    const emailChanged = oldEmail !== email;
+    if (emailChanged && !INSTITUTE_EMAIL_RE.test(email)) {
+      return res.status(400).json({ message: NOT_INSTITUTE });
+    }
     if (empFaculty) {
       return res.status(409).json({ message: `Employee number ${empNo} is already used by another faculty member` });
     }
@@ -1404,13 +1418,21 @@ export const updateFaculty = async (req, res) => {
     faculty.emp_no = empNo;
     faculty.dept = dept;
     await faculty.save({ session });
+    // A new login email signs the faculty member out everywhere and voids any
+    // password-reset code sent to the old address.
     await User.updateOne(
       { role: "Faculty", referenceId: faculty._id },
-      { $set: { name, email } },
+      emailChanged
+        ? {
+            $set: { name, email, passwordChangedAt: new Date(), otpAttemptCount: 0, otpVerifyAttempts: 0 },
+            $unset: { resetOtp: "", resetOtpExpire: "", lastOtpSentAt: "" },
+          }
+        : { $set: { name, email } },
       { session }
     );
     await session.commitTransaction();
     session.endSession();
+    if (emailChanged) noticeEmailChange(oldEmail, email, name);
 
     return res.status(200).json({ message: `Saved ${name}`, faculty: { id: faculty._id, name, email, emp_no: empNo, dept } });
   } catch (err) {
@@ -1559,6 +1581,10 @@ export const updateStudent = async (req, res) => {
       }
 
       let temporaryPassword;
+      const oldEmail = login?.email ?? student.email;
+      if (oldEmail !== fields.email && !INSTITUTE_EMAIL_RE.test(fields.email)) {
+        return { status: 400, message: NOT_INSTITUTE };
+      }
       if (login) {
         if (login.email !== fields.email) {
           login.passwordChangedAt = new Date();
@@ -1578,10 +1604,11 @@ export const updateStudent = async (req, res) => {
       }
       student.set(fields);
       await student.save({ session });
-      return { status: 200, message: "Student details saved.", temporaryPassword };
+      return { status: 200, message: "Student details saved.", temporaryPassword, oldEmail };
     });
-    const { status, message, temporaryPassword } = result;
+    const { status, message, temporaryPassword, oldEmail } = result;
     if (status !== 200) return res.status(status).json({ message });
+    if (oldEmail && oldEmail !== fields.email) noticeEmailChange(oldEmail, fields.email, fields.name);
     if (temporaryPassword) {
       try {
         const delivery = await sendTemporaryStudentPassword(fields, temporaryPassword);

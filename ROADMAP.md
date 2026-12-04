@@ -728,6 +728,8 @@ Prompted by students asking whether faculty feedback is anonymous. Reviewed ever
 
 **Follow-up (same day):** the separate Excel/PDF buttons were replaced by one "Export ▾" menu (`styles/ExportMenu.module.css`), placed beside the page title on the faculty dashboard and detail page, and as "Export all" next to the semester picker on the admin Faculty tab.
 
+**Security follow-up (same day):** staff edits to a login email (faculty or student) now only accept @iiits.in addresses (all 2,137 logins already are). A faculty email change signs them out and voids any reset code, as student changes already did, and the old address gets a notice. Tested on clgproject_test: gmail is refused (400), and a demo faculty member's email was moved and restored; `_sectest.mjs` 62/62.
+
 **Notes:**
 - A faculty member's overall average counts courses with 0 responses as 0. This is the same as the on-screen dashboard, so the numbers match.
 - PDF uses the built-in Latin fonts, so comments written in non-Latin scripts would not render in the PDF. They are intact in Excel.

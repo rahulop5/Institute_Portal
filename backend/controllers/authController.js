@@ -364,6 +364,20 @@ export const sendTemporaryStudentPassword = ({ email, name, rollNumber }, passwo
   });
 };
 
+// Tells the old address that staff moved this login to a new email, so a change
+// the owner didn't expect is noticed. Best effort: skipped when mail is off.
+export const sendLoginEmailChangedNotice = ({ oldEmail, newEmail, name }) => {
+  if (process.env.PROGRAM_EMAILS === "off" || !process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    return Promise.resolve(null);
+  }
+  return transporter.sendMail({
+    from: process.env.EMAIL_USER,
+    to: oldEmail,
+    subject: "Your Institute Portal login email was changed",
+    text: `Hi ${name},\n\nThe Institute Portal login for this address was changed to ${newEmail} by the portal staff, and you have been signed out.\n\nIf you did not expect this, contact the academic office.`,
+  });
+};
+
 // Same answer whether or not the email has an account, so the form can't be used to find accounts.
 const OTP_SENT = { message: "If that email has an account, an OTP has been sent to it." };
 const OTP_INVALID = { message: "Invalid or expired OTP" };
