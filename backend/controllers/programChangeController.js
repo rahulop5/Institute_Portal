@@ -1,5 +1,6 @@
 import { oid } from "../utils/security.js";
-import { projectStartSemester, studentSemesterOn, startWindowProblem } from "../utils/semesterUtils.js";
+import { projectStartSemester, projectEndSemester, semesterCalendarLabel, studentSemesterOn, startWindowProblem, startSemesterProblem } from "../utils/semesterUtils.js";
+import { REVIEW_OPEN, ALL_OPEN, ASSISTANT_DEAN_STAGES, nextStatus, firstStatus } from "../utils/requestStages.js";
 import mongoose from "mongoose";
 import Student from "../models/feedback/Student.js";
 import Faculty from "../models/Faculty.js";
@@ -15,9 +16,9 @@ import HonorsEvaluation from "../models/HonorsEvaluation.js";
 import AP from "../models/AP.js";
 import APEvaluation from "../models/APEvaluation.js";
 import ProgramChangeRequest from "../models/ProgramChangeRequest.js";
-import { RequestError, ENROLLMENT_NEXT, applyEnrollment, closeEnrollment, notifyOutcome, honorsStartSemester } from "./enrollmentController.js";
-import { notifyProgramChangeReceived } from "../utils/programChangeMailer.js";
-import { applyTeamAdd } from "./apTeamController.js";
+import { RequestError, applyEnrollment, closeEnrollment, notifyOutcome, honorsStartSemester } from "./enrollmentController.js";
+import { notifyProgramChangeReceived, notifyRequestOutcome } from "../utils/programChangeMailer.js";
+import { isFinal } from "../utils/evaluationRounds.js";
 
 const PROGRAMS = {
   btp: { label: "BTP", model: "BTP", Project: BTP, Registration: BTPRegistration, Evaluation: BTPEvaluation, semesters: 2, credits: 4 },
@@ -28,19 +29,24 @@ const OTHER_PROGRAM = { btp: "honors", honors: "btp" };
 const PROGRAM_LABELS = { btp: "BTP", honors: "Honors", ap: "Additional Project" };
 const DEFAULT_EVALUATION_CONFIG = [{ maxMarks: 50 }, { maxMarks: 50 }];
 
-const OPEN_STATUSES = ["pending_ugprojects", "pending_assistantdean", "pending_faculty"];
-// What the student who made a request sees as still open (and can withdraw): also an AP
-// team_add still waiting for the invited student to accept.
-const STUDENT_OPEN_STATUSES = [...OPEN_STATUSES, "pending_member"];
-// Adding an Additional Project teammate: the guide first, then UG Projects and
-// the Assistant Dean, whose approval puts the new member on the project.
-const TEAM_ADD_NEXT = { pending_faculty: "pending_ugprojects", pending_ugprojects: "pending_assistantdean", pending_assistantdean: "approved" };
-// Who each open status is waiting on, and where an approval moves it next.
-const STAGES = {
-  pending_ugprojects: { role: "UGProjects", next: "pending_assistantdean" },
-  pending_assistantdean: { role: "AssistantDean", next: "pending_faculty" },
-  pending_faculty: { role: "Faculty", next: "approved" },
+// Who approves what, and in which order: utils/requestStages.js.
+const OPEN_STATUSES = REVIEW_OPEN;
+// What the student who made a request sees as still open (and can withdraw).
+const STUDENT_OPEN_STATUSES = ALL_OPEN;
+// The two reviewers, and the statuses each one's queue holds.
+const REVIEWERS = {
+  assistantdean: { role: "AssistantDean", statuses: ASSISTANT_DEAN_STAGES },
+  faculty: { role: "Faculty", statuses: ["pending_faculty"] },
 };
+// Every project model, for edits and requests that can touch any of them.
+const PROJECT_SOURCES = {
+  BTP: { program: "btp", label: "BTP", Project: BTP, Registration: BTPRegistration, Evaluation: BTPEvaluation },
+  Honors: { program: "honors", label: "Honors", Project: Honors, Registration: HonorsRegistration, Evaluation: HonorsEvaluation },
+  AP: { program: "ap", label: "Additional Project", Project: AP, Registration: APRegistration, Evaluation: APEvaluation },
+};
+const sourceOfProgram = (program) => Object.values(PROJECT_SOURCES).find((s) => s.program === program);
+// Request types UG Projects starts themselves (the student didn't ask).
+const startedByUGProjects = (request) => request.history?.[0]?.role === "UGProjects";
 
 
 const GUIDE_CHANGE_REASON = "Current guide is no longer available on campus";
@@ -156,10 +162,10 @@ function formatRequest(request) {
       ? { name: request.student.name, email: request.student.email, rollNumber: request.student.rollNumber }
       : null,
     guide: request.guide ? { name: request.guide.name, email: request.guide.email } : null,
-    project: request.project ? { name: request.project.name } : null,
-    // team_add: who would join; enrollment: the rest of the team.
-    newMember: request.newMember?.name ? { name: request.newMember.name, email: request.newMember.email, rollNumber: request.newMember.rollNumber } : null,
-    teammates: (request.enrollment?.teammates || []).filter((t) => t?.name).map((t) => ({ name: t.name, email: t.email, rollNumber: t.rollNumber })),
+    project: request.project ? { _id: request.project._id, name: request.project.name } : null,
+    projectModel: request.projectModel || null,
+    // "UGProjects" for a guide change or removal UG Projects asked for.
+    startedBy: request.history?.[0]?.role || "Student",
   };
 }
 
@@ -177,8 +183,6 @@ function populateRequest(query) {
     .populate("student", "name email rollNumber")
     .populate("guide", "name email")
     .populate("newGuide", "name email")
-    .populate("newMember", "name email rollNumber")
-    .populate("enrollment.teammates", "name email rollNumber")
     .populate("project", "name evaluationConfig");
 }
 
@@ -188,11 +192,14 @@ async function evaluationsFor(program, projectId) {
   const evaluations = await PROGRAMS[program].Evaluation.find({ projectRef: projectId }).sort({ time: 1 });
   return evaluations.map((ev) => {
     const entry = ev.marksgiven?.[0];
-    const marks = ev.canstudentsee ? Number(entry?.totalgrade ?? entry?.guidemarks) : NaN;
+    // Final marks count once the guide has saved them, whether or not the
+    // student has been shown them yet.
+    const marks = isFinal(ev) ? Number(entry?.totalgrade ?? entry?.guidemarks) : NaN;
     return {
       time: ev.time,
       maxMarks: ev.maxMarks ?? 50,
       released: ev.canstudentsee,
+      finalized: isFinal(ev),
       marks: Number.isFinite(marks) ? marks : null,
     };
   });
@@ -219,7 +226,7 @@ export const getStudentProgramChange = async (req, res) => {
 
     const enrollments = await findEnrollments(student._id);
     // Topic requests on their way to becoming a project show on the BTP / Honors pages instead.
-    const requests = await populateRequest(ProgramChangeRequest.find({ student: student._id, type: { $ne: "enrollment" } }).sort({ createdAt: -1 }));
+    const requests = await populateRequest(ProgramChangeRequest.find({ student: student._id, type: { $nin: ["enrollment", "delete"] } }).sort({ createdAt: -1 }));
     const openRequests = requests.filter((r) => STUDENT_OPEN_STATUSES.includes(r.status));
     // Topic changes wait on the guide alongside any other request.
     const isTopicChange = (r) => r.type === "topic_change";
@@ -291,10 +298,14 @@ export const createProgramChangeRequest = async (req, res) => {
     const open = await ProgramChangeRequest.findOne({
       student: student._id,
       program,
-      type: { $ne: "topic_change" },
+      type: { $nin: ["topic_change", "delete"] },
       status: { $in: OPEN_STATUSES },
     });
-    if (open) return res.status(400).json({ message: `You already have an open ${label} request` });
+    if (open) {
+      return res.status(400).json({
+        message: startedByUGProjects(open) ? `UG Projects has a ${label} guide change open for your project` : `You already have an open ${label} request`,
+      });
+    }
 
     const { project } = enrollment;
     const options = requestOptions(program, project, await semesterContext(student, program, project));
@@ -323,11 +334,13 @@ export const createProgramChangeRequest = async (req, res) => {
       newGuide: newGuide?._id,
       newTopic: type === "guide_change" && newTopic ? { name: newTopic.name.trim(), about: newTopic.about?.trim() } : undefined,
       reason: reason.trim(),
+      status: firstStatus(type),
       history: [{ role: "Student", email: req.user.email, action: "submitted" }],
     });
-    notifyProgramChangeReceived(request, "pending_ugprojects");
+    notifyProgramChangeReceived(request, request.status);
 
-    return res.status(201).json({ message: "Request submitted to UG Projects", requestId: request._id });
+    const to = type === "guide_change" ? newGuide.name : "your guide";
+    return res.status(201).json({ message: `Request sent to ${to}. The Assistant Dean Academics approves it after them.`, requestId: request._id });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ message: "Error submitting request" });
@@ -343,7 +356,7 @@ export const withdrawProgramChangeRequest = async (req, res) => {
     if (!student) return res.status(404).json({ message: "Student not found" });
 
     const request = await ProgramChangeRequest.findOneAndUpdate(
-      { _id: requestId, student: student._id, status: { $in: STUDENT_OPEN_STATUSES } },
+      { _id: requestId, student: student._id, status: { $in: STUDENT_OPEN_STATUSES }, "history.0.role": "Student" },
       {
         $set: { status: "withdrawn" },
         $push: { history: { role: "Student", email: req.user.email, action: "withdrawn" } },
@@ -359,13 +372,13 @@ export const withdrawProgramChangeRequest = async (req, res) => {
   }
 };
 
-// ---------- Reviewers (UG Projects, Assistant Dean, Faculty) ----------
+// ---------- Reviewers (Faculty, Assistant Dean) ----------
 
-// stage: the open status this reviewer acts on. Faculty see requests for
-// projects they guide, and guide changes that propose them as the new guide.
-export const listForReviewer = (stage) => async (req, res) => {
+// reviewer: "faculty" or "assistantdean". Faculty see requests for projects
+// they guide, and guide changes that propose them as the new guide.
+export const listForReviewer = (reviewer) => async (req, res) => {
   try {
-    const { role } = STAGES[stage];
+    const { role, statuses } = REVIEWERS[reviewer];
     const scope = {};
     if (role === "Faculty") {
       const faculty = await Faculty.findOne({ email: req.user.email });
@@ -377,9 +390,9 @@ export const listForReviewer = (stage) => async (req, res) => {
     }
 
     const [pending, history] = await Promise.all([
-      populateRequest(ProgramChangeRequest.find({ ...scope, status: stage }).sort({ createdAt: 1 })),
+      populateRequest(ProgramChangeRequest.find({ ...scope, status: { $in: statuses } }).sort({ createdAt: 1 })),
       populateRequest(
-        ProgramChangeRequest.find({ ...scope, "history.role": role, status: { $ne: stage } }).sort({ updatedAt: -1 })
+        ProgramChangeRequest.find({ ...scope, history: { $elemMatch: { role, action: { $in: ["approved", "rejected"] } } }, status: { $nin: statuses } }).sort({ updatedAt: -1 })
       ),
     ]);
 
@@ -393,8 +406,8 @@ export const listForReviewer = (stage) => async (req, res) => {
   }
 };
 
-export const decideForReviewer = (stage) => async (req, res) => {
-  const { role } = STAGES[stage];
+export const decideForReviewer = (reviewer) => async (req, res) => {
+  const { role, statuses } = REVIEWERS[reviewer];
   const { decision } = req.body;
   const requestId = oid(req.body.requestId);
   const remark = typeof req.body.remark === "string" ? req.body.remark.slice(0, 2000) : undefined;
@@ -412,10 +425,9 @@ export const decideForReviewer = (stage) => async (req, res) => {
   try {
     const request = await ProgramChangeRequest.findById(requestId).populate("guide", "email").populate("newGuide", "email");
     if (!request) return res.status(404).json({ message: "Request not found" });
-    // An enrollment never waits on the guide at this point: they already sent it on.
-    const next =
-      request.type === "enrollment" ? ENROLLMENT_NEXT[stage] : request.type === "team_add" ? TEAM_ADD_NEXT[stage] : STAGES[stage].next;
-    if (!next) return res.status(400).json({ message: "This request is no longer waiting on you" });
+    if (!statuses.includes(request.status)) return res.status(400).json({ message: "This request is no longer waiting on you" });
+    const stage = request.status;
+    const next = nextStatus(request, role);
     const update = { $set: { status: decision === "approve" ? next : "rejected" }, $push: { history: entry } };
 
     // A guide change is decided by the proposed new guide, everything else by the current one.
@@ -433,6 +445,7 @@ export const decideForReviewer = (stage) => async (req, res) => {
         await closeEnrollment(updated, "rejected");
         notifyOutcome(updated, "rejected", { rejectedBy: role, remark: entry.remark });
       }
+      if (decision === "reject") notifyRequestOutcome(updated, "rejected");
       // `updated` already includes this approval in its history, which is the trail the next reviewer sees.
       if (decision === "approve") notifyProgramChangeReceived(updated, next);
       return res.status(200).json({ message: decision === "approve" ? "Request approved and forwarded" : "Request rejected" });
@@ -451,6 +464,7 @@ export const decideForReviewer = (stage) => async (req, res) => {
       await session.endSession();
     }
     if (applied?.type === "enrollment") notifyOutcome(applied, "approved");
+    else if (applied) notifyRequestOutcome(applied, "approved");
     return res.status(200).json({ message: "Request approved and applied" });
   } catch (err) {
     if (err instanceof RequestError || err.status === 400) return res.status(400).json({ message: err.message });
@@ -463,8 +477,8 @@ export const decideForReviewer = (stage) => async (req, res) => {
 
 async function applyRequest(request, session) {
   if (request.type === "enrollment") return applyEnrollment(request, session);
-  if (request.type === "team_add") return applyTeamAdd(request, session);
-  const from = PROGRAMS[request.program];
+  if (request.type === "delete") return applyRemoval(request, session);
+  const from = PROGRAMS[request.program] || sourceOfProgram(request.program);
   const project = await from.Project.findById(request.project).session(session);
   if (!project || !["active", "completed"].includes(project.status)) {
     throw new RequestError(`This ${from.label} project is no longer open`);
@@ -550,6 +564,7 @@ async function carryProjectOver(request, project, fromRegistration, session) {
         projectRef: newProject._id,
         time: ev.time,
         canstudentsee: ev.canstudentsee,
+        finalized: ev.finalized,
         remark: ev.remark,
         maxMarks: ev.maxMarks,
         resources: ev.resources.map((r) => ({ resourceURL: r.resourceURL })),
@@ -751,11 +766,29 @@ export const getProjectDetail = async (req, res) => {
         name: project.name,
         about: project.about,
         status: project.status,
-        guide: project.guide ? { name: project.guide.name, email: project.guide.email } : null,
+        guide: project.guide ? { name: project.guide.name, email: project.guide.email, dept: project.guide.dept } : null,
         evaluators: project.evaluators.map((e) => ({ name: e.evaluator?.name, email: e.evaluator?.email })),
         student: student ? { name: student.name, email: student.email, rollNumber: student.rollNumber, batch: student.batch } : null,
         team: project.students.map((s) => s.student?.student).filter(Boolean).map((s) => ({ name: s.name, rollNumber: s.rollNumber })),
-        startSemester: projectStartSemester(student?.batch, project, evaluations),
+        ...(() => {
+          const start = projectStartSemester(student?.batch, project, evaluations);
+          const end = projectEndSemester(source.program, start);
+          return {
+            startSemester: start,
+            endSemester: end,
+            startTerm: semesterCalendarLabel(student?.batch, start),
+            endTerm: semesterCalendarLabel(student?.batch, end),
+            // Entered by UG Projects rather than worked out from the dates.
+            startEntered: !!project.startSemester,
+          };
+        })(),
+        guideId: project.guide?._id || null,
+        detailHistory: (project.detailHistory || []).map((d) => ({ field: d.field, from: d.from, to: d.to, role: d.role, at: d.at })),
+        // A change on its way through the reviewers, so UG Projects doesn't start a second one.
+        pending: await (async () => {
+          const open = await ProgramChangeRequest.findOne({ project: project._id, status: { $in: ALL_OPEN } }).populate("newGuide", "name");
+          return open ? { _id: open._id, type: open.type, status: open.status, newGuide: open.newGuide?.name || null, startedBy: open.history?.[0]?.role } : null;
+        })(),
         evaluationsPerSemester: (project.evaluationConfig?.length || DEFAULT_EVALUATION_CONFIG.length),
         updates: [...(project.updates || [])].sort((a, b) => new Date(b.time) - new Date(a.time)).map((u) => ({ update: u.update, time: u.time })),
         topicHistory: (project.topicHistory || []).map((t) => ({ name: t.name, role: t.role, at: t.at })),
@@ -766,9 +799,10 @@ export const getProjectDetail = async (req, res) => {
           time: ev.time,
           maxMarks: ev.maxMarks ?? 50,
           released: !!ev.canstudentsee,
+          finalized: isFinal(ev),
           remark: ev.remark || null,
           guideMarks: number(entry?.guidemarks),
-          finalMarks: number(entry?.totalgrade ?? entry?.guidemarks),
+          finalMarks: isFinal(ev) ? number(entry?.totalgrade ?? entry?.guidemarks) : null,
           panel: (ev.panelEvaluations || []).map((p) => ({
             name: p.evaluator?.name,
             submitted: !!p.submitted,
@@ -779,7 +813,7 @@ export const getProjectDetail = async (req, res) => {
           finals: project.students.length > 1
             ? project.students.map((s) => {
                 const m = ev.marksgiven.find((g) => String(g.student) === String(s.student?._id));
-                return { name: s.student?.student?.name, marks: number(m?.totalgrade ?? m?.guidemarks) };
+                return { name: s.student?.student?.name, marks: isFinal(ev) ? number(m?.totalgrade ?? m?.guidemarks) : null };
               })
             : null,
         };
@@ -825,3 +859,224 @@ export const listFacultyForStudent = async (req, res) => {
     return res.status(500).json({ message: "Error loading faculty" });
   }
 };
+
+// ---------- UG Projects ----------
+// UG Projects no longer approves requests. They follow every request, edit a
+// confirmed project's details directly, and start two kinds of request that
+// go through the usual reviewers: a guide change (proposed new guide, then the
+// Assistant Dean) and removing a project (the Assistant Dean).
+
+// Every request, open or closed, with where it stands. Read-only.
+export const listForUGProjects = async (req, res) => {
+  try {
+    const [open, closed] = await Promise.all([
+      populateRequest(ProgramChangeRequest.find({ status: { $in: ALL_OPEN } }).sort({ createdAt: 1 })),
+      populateRequest(ProgramChangeRequest.find({ status: { $nin: ALL_OPEN } }).sort({ updatedAt: -1 }).limit(500)),
+    ]);
+    return res.status(200).json({
+      pending: await Promise.all(open.map(withEvaluationSummary)),
+      history: closed.map(formatRequest),
+    });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ message: "Error loading requests" });
+  }
+};
+
+// Loads the project a UG Projects action is about, from { projectModel, projectId }.
+async function projectFor(body) {
+  const source = PROJECT_SOURCES[body?.projectModel];
+  const id = oid(body?.projectId);
+  if (!source || !id) throw new RequestError("Project required");
+  const project = await source.Project.findById(id).populate("guide", "name email");
+  if (!project) throw new RequestError("Project not found");
+  const registrations = await source.Registration.find({ _id: { $in: project.students.map((s) => s.student) } });
+  const student = registrations[0] ? await Student.findById(registrations[0].student) : null;
+  return { source, project, registrations, student };
+}
+
+const cleanReason = (value) => (typeof value === "string" ? value.trim().slice(0, 2000) : "");
+
+async function openRequestOn(projectId, types) {
+  return ProgramChangeRequest.findOne({ project: projectId, type: { $in: types }, status: { $in: ALL_OPEN } });
+}
+
+const sendError = (res, err, fallback) => {
+  if (err instanceof RequestError) return res.status(400).json({ message: err.message });
+  console.error(err);
+  return res.status(500).json({ message: fallback });
+};
+
+// Statuses UG Projects can set directly. Dropped / switched / removed only
+// ever come from an approved request.
+const EDITABLE_STATUSES = ["active", "completed", "discontinued"];
+
+// POST /programchange/ugprojects/project/edit
+// { projectModel, projectId, name, about, startSemester (number or null), status }
+export const editProjectAsUGProjects = async (req, res) => {
+  try {
+    const { source, project, registrations, student } = await projectFor(req.body);
+    if (!EDITABLE_STATUSES.includes(project.status)) {
+      return res.status(400).json({ message: "Only projects that are in progress, completed or discontinued can be edited" });
+    }
+    const actor = { role: "UGProjects", email: req.user.email };
+    const changes = [];
+
+    const topic = validTopic(req.body);
+    if (!topic) return res.status(400).json({ message: "Enter a project title" });
+    if (topic.name.length > 200) return res.status(400).json({ message: "Project title is too long (200 characters max)" });
+    if (topic.name !== project.name || topic.about !== (project.about || "")) {
+      setTopic(project, topic.name, topic.about.slice(0, 2000), actor);
+      changes.push("title");
+    }
+
+    if (req.body.startSemester !== undefined) {
+      const value = req.body.startSemester === null || req.body.startSemester === "" ? null : Number(req.body.startSemester);
+      const problem = value === null ? null : startSemesterProblem(source.program, value, student?.batch);
+      if (problem) return res.status(400).json({ message: problem });
+      if ((project.startSemester || null) !== value) {
+        project.detailHistory.push({ field: "startSemester", from: String(project.startSemester ?? "auto"), to: String(value ?? "auto"), ...actor });
+        project.startSemester = value ?? undefined;
+        changes.push("start semester");
+      }
+    }
+
+    const status = req.body.status;
+    if (status !== undefined && status !== project.status) {
+      if (!EDITABLE_STATUSES.includes(status)) return res.status(400).json({ message: "Choose In progress, Completed or Discontinued" });
+      const ids = registrations.map((r) => r._id);
+      if (status === "discontinued") {
+        // Like a guide stopping: the students are free to start another project.
+        await source.Registration.updateMany({ _id: { $in: ids }, project: project._id }, { $set: { project: null } });
+      } else if (project.status === "discontinued") {
+        // Reopening: every student must still be free.
+        for (const reg of registrations) {
+          const name = (await Student.findById(reg.student, "name"))?.name || "A student";
+          if (reg.project && !reg.project.equals(project._id)) return res.status(400).json({ message: `${name} is already in another ${source.label} project` });
+          const otherProgram = OTHER_PROGRAM[source.program];
+          if (otherProgram && (await PROGRAMS[otherProgram].Registration.exists({ student: reg.student, project: { $ne: null } }))) {
+            return res.status(400).json({ message: `${name} is already in ${otherProgram === "btp" ? "a BTP" : "an Honors"} project` });
+          }
+        }
+        await source.Registration.updateMany({ _id: { $in: ids } }, { $set: { project: project._id } });
+      }
+      project.detailHistory.push({ field: "status", from: project.status, to: status, ...actor });
+      project.status = status;
+      changes.push("status");
+    }
+
+    if (!changes.length) return res.status(400).json({ message: "Nothing to save: no details were changed" });
+    await project.save();
+    return res.status(200).json({ message: `Saved: ${changes.join(", ")}` });
+  } catch (err) {
+    return sendError(res, err, "Error saving the project");
+  }
+};
+
+// POST /programchange/ugprojects/guide  { projectModel, projectId, newGuideId, newTopic?, reason }
+// Starts a guide change for the student: the proposed guide accepts, then the
+// Assistant Dean approves.
+export const requestGuideChangeAsUGProjects = async (req, res) => {
+  try {
+    const reason = cleanReason(req.body.reason);
+    if (!reason) return res.status(400).json({ message: "A reason is required" });
+    const { source, project, student } = await projectFor(req.body);
+    if (project.status !== "active") return res.status(400).json({ message: "Only a project in progress can move to a new guide" });
+    if (!student) return res.status(400).json({ message: "This project has no student" });
+    const newGuide = await Faculty.findById(oid(req.body.newGuideId));
+    if (!newGuide) return res.status(400).json({ message: "Choose the new guide" });
+    if (newGuide._id.equals(project.guide._id)) return res.status(400).json({ message: "Choose a different faculty member from the current guide" });
+    const newTopic = req.body.newTopic?.name?.trim() ? { name: req.body.newTopic.name.trim().slice(0, 200), about: req.body.newTopic.about?.trim().slice(0, 2000) } : undefined;
+
+    // One change at a time per project, whoever asked for it.
+    const open = await openRequestOn(project._id, ["drop", "switch", "guide_change", "delete"]);
+    if (open) return res.status(400).json({ message: "This project already has a change waiting for a decision. See Requests." });
+
+    const request = await ProgramChangeRequest.create({
+      student: student._id,
+      program: source.program,
+      type: "guide_change",
+      project: project._id,
+      projectModel: Object.keys(PROJECT_SOURCES).find((k) => PROJECT_SOURCES[k] === source),
+      guide: project.guide._id,
+      newGuide: newGuide._id,
+      newTopic,
+      reason,
+      status: firstStatus("guide_change"),
+      history: [{ role: "UGProjects", email: req.user.email, action: "submitted", remark: reason }],
+    });
+    notifyProgramChangeReceived(request, request.status);
+    return res.status(201).json({ message: `Sent to ${newGuide.name}. The Assistant Dean Academics approves it after them.` });
+  } catch (err) {
+    return sendError(res, err, "Error requesting the guide change");
+  }
+};
+
+// POST /programchange/ugprojects/remove  { projectModel, projectId, reason }
+// Asks the Assistant Dean to remove a project entered by mistake.
+export const requestRemovalAsUGProjects = async (req, res) => {
+  try {
+    const reason = cleanReason(req.body.reason);
+    if (!reason) return res.status(400).json({ message: "A reason is required" });
+    const { source, project, student } = await projectFor(req.body);
+    if (project.status === "removed") return res.status(400).json({ message: "This project has already been removed" });
+    if (!student) return res.status(400).json({ message: "This project has no student" });
+    if (await openRequestOn(project._id, ["delete"])) return res.status(400).json({ message: "Removing this project is already waiting for the Assistant Dean" });
+
+    const request = await ProgramChangeRequest.create({
+      student: student._id,
+      program: source.program,
+      type: "delete",
+      project: project._id,
+      projectModel: Object.keys(PROJECT_SOURCES).find((k) => PROJECT_SOURCES[k] === source),
+      guide: project.guide._id,
+      reason,
+      status: firstStatus("delete"),
+      history: [{ role: "UGProjects", email: req.user.email, action: "submitted", remark: reason }],
+    });
+    notifyProgramChangeReceived(request, request.status);
+    return res.status(201).json({ message: "Sent to the Assistant Dean Academics for approval" });
+  } catch (err) {
+    return sendError(res, err, "Error requesting the removal");
+  }
+};
+
+// POST /programchange/ugprojects/withdraw  { requestId } - a guide change or
+// removal UG Projects asked for, while it is still open.
+export const withdrawAsUGProjects = async (req, res) => {
+  try {
+    const requestId = oid(req.body.requestId);
+    if (!requestId) return res.status(400).json({ message: "Request ID required" });
+    const request = await ProgramChangeRequest.findOneAndUpdate(
+      { _id: requestId, status: { $in: REVIEW_OPEN }, "history.0.role": "UGProjects" },
+      { $set: { status: "withdrawn" }, $push: { history: { role: "UGProjects", email: req.user.email, action: "withdrawn" } } }
+    );
+    if (!request) return res.status(400).json({ message: "No open request of yours to withdraw" });
+    return res.status(200).json({ message: "Request withdrawn" });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ message: "Error withdrawing the request" });
+  }
+};
+
+// Final approval of a removal: the project is closed as "removed" and its
+// students are free to start again. Evaluations stay in the database.
+async function applyRemoval(request, session) {
+  const source = PROJECT_SOURCES[request.projectModel];
+  const project = await source.Project.findById(request.project).session(session);
+  if (!project || project.status === "removed") throw new RequestError("This project has already been removed");
+  project.detailHistory.push({ field: "status", from: project.status, to: "removed", role: "AssistantDean", email: request.history.at(-1)?.email || "" });
+  project.status = "removed";
+  await project.save({ session });
+  await source.Registration.updateMany(
+    { _id: { $in: project.students.map((s) => s.student) }, project: project._id },
+    { $set: { project: null } },
+    { session }
+  );
+  // Anything else still open on this project can no longer happen.
+  await ProgramChangeRequest.updateMany(
+    { project: project._id, _id: { $ne: request._id }, status: { $in: ALL_OPEN } },
+    { $set: { status: "rejected" }, $push: { history: { role: "AssistantDean", email: request.history.at(-1)?.email || "", action: "rejected", remark: "The project was removed" } } },
+    { session }
+  );
+}

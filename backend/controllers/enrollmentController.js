@@ -12,14 +12,14 @@ import HonorsRegistration from "../models/HonorsRegistration.js";
 import ProgramChangeRequest from "../models/ProgramChangeRequest.js";
 import { clearOpenRequests } from "./topicProposalController.js";
 import { notifyEnrollment } from "../utils/programMailer.js";
+import { notifyProgramChangeReceived } from "../utils/programChangeMailer.js";
 import BTPEvaluation from "../models/BTPEvaluation.js";
 import HonorsEvaluation from "../models/HonorsEvaluation.js";
 import { projectStartSemester, studentSemesterOn } from "../utils/semesterUtils.js";
-import { apTeamBlock, joinTeam } from "./apTeamController.js";
 
 // A student's BTP / Honors topic request, once the faculty member accepts it,
-// is not a project yet: it goes to UG Projects, then the Assistant Dean, and
-// only their approval creates the project. The request lives in
+// is not a project yet: it goes to the Assistant Dean, and only their approval
+// creates the project (see utils/requestStages.js). The request lives in
 // ProgramChangeRequest (type "enrollment") so the same review queues handle it.
 
 // Thrown inside the approval transaction for problems the caller should see
@@ -31,9 +31,9 @@ const KINDS = {
   honors: { label: "Honors", model: "Honors", Project: Honors, Topic: HonorsTopic, Registration: HonorsRegistration, OtherRegistration: BTPRegistration, otherLabel: "a BTP" },
 };
 
-export const ENROLLMENT_OPEN = ["pending_ugprojects", "pending_assistantdean"];
-// Where an approval moves an enrollment from each stage.
-export const ENROLLMENT_NEXT = { pending_ugprojects: "pending_assistantdean", pending_assistantdean: "approved" };
+// Accepted by the guide and waiting on the Assistant Dean ("pending_ugprojects"
+// only on requests from before UG Projects stopped approving).
+export const ENROLLMENT_OPEN = ["pending_assistantdean", "pending_ugprojects"];
 
 const DEFAULT_EVALUATION_CONFIG = [{ maxMarks: 50 }, { maxMarks: 50 }];
 
@@ -133,7 +133,7 @@ export const forwardTopicRequest = (program) => async (req, res) => {
     }
 
     const student = await Student.findById(studentReg.student);
-    await ProgramChangeRequest.create({
+    const forwarded = await ProgramChangeRequest.create({
       student: studentReg.student,
       program,
       type: "enrollment",
@@ -148,7 +148,7 @@ export const forwardTopicRequest = (program) => async (req, res) => {
         proposed: !!topicSub.proposedBy,
         evaluationConfig,
       },
-      status: "pending_ugprojects",
+      status: "pending_assistantdean",
       history: [
         { role: "Student", email: student.email, action: "submitted", remark: request.message || undefined },
         { role: "Faculty", email: req.user.email, action: "approved" },
@@ -161,7 +161,8 @@ export const forwardTopicRequest = (program) => async (req, res) => {
     if (registered) registered.status = "UnderReview";
     await studentReg.save();
 
-    return res.status(200).json({ message: "Sent to UG Projects for approval" });
+    notifyProgramChangeReceived(forwarded, "pending_assistantdean");
+    return res.status(200).json({ message: "Sent to the Assistant Dean Academics for approval" });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ message: "Error sending request for approval" });
@@ -217,6 +218,7 @@ export async function applyEnrollment(request, session) {
             projectRef: project._id,
             time: ev.time,
             canstudentsee: ev.canstudentsee,
+            finalized: ev.finalized,
             remark: ev.remark,
             maxMarks: ev.maxMarks,
             resources: ev.resources.map((r) => ({ resourceURL: r.resourceURL })),
@@ -291,29 +293,15 @@ export const forwardAPRequest = async (req, res) => {
     if (await findOpenEnrollment(studentReg.student, ["ap"])) {
       return res.status(400).json({ message: "This student already has a request under review with another faculty member" });
     }
-    // Every teammate must have agreed to join (proposals from before acceptance existed have no
-    // acceptedTeammates and count as agreed) and must still be free to join.
-    const teammates = request.teammates || [];
-    if (request.acceptedTeammates && teammates.some((t) => !request.acceptedTeammates.some((a) => a.equals(t)))) {
-      return res.status(400).json({ message: "Every teammate has to accept the invitation before you can send this proposal on." });
-    }
-    for (const id of teammates) {
-      const block = await apTeamBlock(id);
-      if (block) {
-        const mate = await Student.findById(id, "name");
-        return res.status(400).json({ message: `Teammate ${mate?.name || ""} ${block}, so this proposal can't be sent on.`.replace("  ", " ") });
-      }
-    }
-
     const student = await Student.findById(studentReg.student);
-    await ProgramChangeRequest.create({
+    const forwarded = await ProgramChangeRequest.create({
       student: studentReg.student,
       program: "ap",
       type: "enrollment",
       guide: fac._id,
       reason: request.proposalText,
-      enrollment: { topicName: request.proposalTitle, topicAbout: request.proposalText, message: "", proposed: true, evaluationConfig, teammates },
-      status: "pending_ugprojects",
+      enrollment: { topicName: request.proposalTitle, topicAbout: request.proposalText, message: "", proposed: true, evaluationConfig },
+      status: "pending_assistantdean",
       history: [
         { role: "Student", email: student.email, action: "submitted" },
         { role: "Faculty", email: req.user.email, action: "approved" },
@@ -326,7 +314,8 @@ export const forwardAPRequest = async (req, res) => {
     if (registered) registered.status = "UnderReview";
     await studentReg.save();
 
-    return res.status(200).json({ message: "Sent to UG Projects for approval" });
+    notifyProgramChangeReceived(forwarded, "pending_assistantdean");
+    return res.status(200).json({ message: "Sent to the Assistant Dean Academics for approval" });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ message: "Error sending request for approval" });
@@ -359,8 +348,6 @@ async function applyAPEnrollment(request, session) {
   await registration.save({ session });
   // Their other proposals to other faculty members are no longer needed.
   await APFacultyRequest.updateMany({ "requests.student": registration._id }, { $pull: { requests: { student: registration._id } } }, { session });
-  // The rest of the team joins the same project.
-  if (e.teammates?.length) await joinTeam(project, e.teammates, session, request._id);
 }
 
 async function closeAPEnrollment(request, outcome) {

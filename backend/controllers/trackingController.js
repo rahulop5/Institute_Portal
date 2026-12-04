@@ -2,7 +2,11 @@
 // student stands in BTP / Honors / Additional Project, from the first topic
 // request to a finished or closed project. Seeing a request here does not let
 // anyone decide it early - decisions stay in the review queues.
-import { studentSemesterOn, startWindowProblem } from "../utils/semesterUtils.js";
+import { studentSemesterOn, startWindowProblem, projectStartSemester, projectEndSemester, semesterCalendarLabel } from "../utils/semesterUtils.js";
+import { ALL_OPEN } from "../utils/requestStages.js";
+import BTPEvaluation from "../models/BTPEvaluation.js";
+import HonorsEvaluation from "../models/HonorsEvaluation.js";
+import APEvaluation from "../models/APEvaluation.js";
 import Student from "../models/feedback/Student.js";
 import BTP from "../models/BTP.js";
 import Honors from "../models/Honors.js";
@@ -17,32 +21,50 @@ import ProgramChangeRequest from "../models/ProgramChangeRequest.js";
 import { ENROLLMENT_OPEN } from "./enrollmentController.js";
 
 const PROGRAMS = [
-  { program: "btp", label: "BTP", model: "BTP", Project: BTP, Topic: BTPTopic, Registration: BTPRegistration },
-  { program: "honors", label: "Honors", model: "Honors", Project: Honors, Topic: HonorsTopic, Registration: HonorsRegistration },
-  { program: "ap", label: "Additional Project", model: "AP", Project: AP, Registration: APRegistration },
+  { program: "btp", label: "BTP", model: "BTP", Project: BTP, Topic: BTPTopic, Registration: BTPRegistration, Evaluation: BTPEvaluation },
+  { program: "honors", label: "Honors", model: "Honors", Project: Honors, Topic: HonorsTopic, Registration: HonorsRegistration, Evaluation: HonorsEvaluation },
+  { program: "ap", label: "Additional Project", model: "AP", Project: AP, Registration: APRegistration, Evaluation: APEvaluation },
 ];
 const LABELS = Object.fromEntries(PROGRAMS.map((p) => [p.program, p.label]));
-const STUDENT_FIELDS = "name email rollNumber batch";
+const STUDENT_FIELDS = "name email rollNumber batch department";
 
-const person = (p) => (p ? { name: p.name, email: p.email } : null);
-const studentInfo = (s) => ({ name: s.name, email: s.email, rollNumber: s.rollNumber, batch: s.batch });
+const person = (p) => (p ? { name: p.name, email: p.email, dept: p.dept } : null);
+const studentInfo = (s) => ({ name: s.name, email: s.email, rollNumber: s.rollNumber, batch: s.batch, department: s.department });
+
+// A semester number with the term it falls in for this student's batch.
+const semesterInfo = (batch, number) => (number ? { number, term: semesterCalendarLabel(batch, number) } : null);
 
 function row(student, program, stage, extra) {
   return { student: studentInfo(student), program, programLabel: LABELS[program], stage, topic: null, faculty: null, project: null, ...extra };
 }
 
-// Created projects, whatever their status.
-async function projectRows({ program, model, Project }) {
-  const projects = await Project.find({})
-    .populate("guide", "name email")
-    .populate({ path: "students.student", populate: { path: "student", select: STUDENT_FIELDS } });
+// Created projects, whatever their status, with the semesters they run in
+// (for each student: semesters count from the student's own batch).
+async function projectRows({ program, model, Project, Evaluation }) {
+  const [projects, firstRounds, openRequests] = await Promise.all([
+    Project.find({})
+      .populate("guide", "name email dept")
+      .populate({ path: "students.student", populate: { path: "student", select: STUDENT_FIELDS } }),
+    Evaluation.aggregate([{ $group: { _id: "$projectRef", time: { $min: "$time" } } }]),
+    ProgramChangeRequest.find({ projectModel: model, status: { $in: ALL_OPEN } }, "project type status"),
+  ]);
+  const firstRound = new Map(firstRounds.map((r) => [String(r._id), r.time]));
+  const pendingOn = new Map(openRequests.map((r) => [String(r.project), { type: r.type, status: r.status }]));
   return projects.flatMap((project) =>
-    project.students.map((s) => s.student?.student).filter(Boolean).map((student) => row(student, program, project.status, {
-      key: `project:${project._id}:${student._id}`,
-      topic: project.name,
-      faculty: person(project.guide),
-      project: { _id: project._id, program, projectModel: model, status: project.status, name: project.name, about: project.about },
-    }))
+    project.students.map((s) => s.student?.student).filter(Boolean).map((student) => {
+      const first = firstRound.get(String(project._id));
+      const start = projectStartSemester(student.batch, project, first ? [{ time: first }] : []);
+      return row(student, program, project.status, {
+        key: `project:${project._id}:${student._id}`,
+        topic: project.name,
+        faculty: person(project.guide),
+        start: semesterInfo(student.batch, start),
+        end: semesterInfo(student.batch, projectEndSemester(program, start)),
+        startEntered: !!project.startSemester,
+        pending: pendingOn.get(String(project._id)) || null,
+        project: { _id: project._id, program, projectModel: model, status: project.status, name: project.name, about: project.about },
+      });
+    })
   );
 }
 
@@ -64,14 +86,15 @@ async function withFacultyRows({ program, Topic, Registration }) {
   );
 }
 
-// Accepted by the faculty member and waiting on UG Projects or the Assistant Dean.
+// Accepted by the faculty member and waiting on the Assistant Dean (requests
+// from before UG Projects stopped approving can still say "pending_ugprojects").
 async function inReviewRows() {
   const requests = await ProgramChangeRequest.find({ type: "enrollment", status: { $in: ENROLLMENT_OPEN } })
     .populate("student", STUDENT_FIELDS)
     .populate("guide", "name email");
   return requests
     .filter((r) => r.student)
-    .map((r) => row(r.student, r.program, r.status, { key: `review:${r._id}`, topic: r.enrollment?.topicName || null, faculty: person(r.guide), since: r.createdAt }));
+    .map((r) => row(r.student, r.program, "pending_assistantdean", { key: `review:${r._id}`, topic: r.enrollment?.topicName || null, faculty: person(r.guide), since: r.createdAt }));
 }
 
 // Turned down by the faculty member or a reviewer. The student's own

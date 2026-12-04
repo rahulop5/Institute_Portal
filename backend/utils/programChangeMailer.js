@@ -6,6 +6,7 @@ import BTP from "../models/BTP.js";
 import Honors from "../models/Honors.js";
 import AP from "../models/AP.js";
 import { getTransporter, mailConfigured, esc } from "./mailer.js";
+import { programsHidden } from "./hiddenPrograms.js";
 
 const PROGRAM_LABEL = { btp: "BTP", honors: "Honors", ap: "Additional Project" };
 const OTHER = { btp: "honors", honors: "btp" };
@@ -16,10 +17,9 @@ const idOf = (x) => x?._id ?? x;
 
 // Who the request has just landed on, keyed by the status it is now waiting at.
 async function recipientsFor(request, stage) {
-  if (stage === "pending_ugprojects") {
-    return { stageLabel: "UG Projects", people: await UGProjects.find({}, "name email") };
-  }
-  if (stage === "pending_assistantdean") {
+  // "pending_ugprojects" only on requests from before UG Projects stopped
+  // approving; those wait on the Assistant Dean now.
+  if (stage === "pending_assistantdean" || stage === "pending_ugprojects") {
     return { stageLabel: "Assistant Dean Academics", people: await AssistantDean.find({}, "name email") };
   }
   // A guide change is decided by the proposed new guide, everything else by the current guide.
@@ -43,12 +43,12 @@ async function describe(request) {
       const topic = request.newTopic?.name ? `, new topic "${request.newTopic.name}"` : ", keeping the current topic";
       return `Guide change: move ${from} project to ${newGuide?.name || "another faculty member"}${topic}`;
     }
-    case "team_add": {
-      const member = await Student.findById(idOf(request.newMember), "name");
-      return `Add ${member?.name || "a teammate"} to the ${from} team`;
-    }
     case "topic_change":
       return `Topic change on ${from} project to "${request.newTopic?.name}"`;
+    case "enrollment":
+      return `New ${from} project: "${request.enrollment?.topicName || "untitled"}"`;
+    case "delete":
+      return `Remove ${from} project (asked by UG Projects)`;
     default:
       return request.type;
   }
@@ -63,6 +63,8 @@ async function describe(request) {
  * only logged because the request itself is already saved.
  */
 export function notifyProgramChangeReceived(request, stage) {
+  // Hidden programs: the people it would go to can't open them yet.
+  if (programsHidden()) return;
   if (!mailConfigured()) {
     console.warn("[programChangeMailer] EMAIL_USER/EMAIL_PASS not set, skipping email");
     return;
@@ -76,7 +78,7 @@ export function notifyProgramChangeReceived(request, stage) {
     }
 
     const student = await Student.findById(idOf(request.student), "name email rollNumber");
-    const project = await PROJECT_MODEL[request.program].findById(idOf(request.project), "name");
+    const project = request.project ? await PROJECT_MODEL[request.program].findById(idOf(request.project), "name") : null;
     const what = await describe(request);
     const studentLine = `${student?.name || "A student"}${student?.rollNumber ? ` (${student.rollNumber})` : ""}`;
 
@@ -119,4 +121,43 @@ export function notifyProgramChangeReceived(request, stage) {
 </div>`,
     });
   })().catch((err) => console.error(`[programChangeMailer] failed for request ${request._id}:`, err.message));
+}
+
+/**
+ * After the last decision on a request UG Projects started (a guide change or
+ * a removal), or on a removal: tell UG Projects, and for an approved removal
+ * also the student(s) and the guide. Fire-and-forget like the mail above.
+ */
+export function notifyRequestOutcome(request, outcome) {
+  const ugStarted = request.history?.[0]?.role === "UGProjects";
+  if (!ugStarted) return;
+  // Hidden programs: the people it would go to can't open them yet.
+  if (programsHidden()) return;
+  if (!mailConfigured()) {
+    console.warn("[programChangeMailer] EMAIL_USER/EMAIL_PASS not set, skipping outcome email");
+    return;
+  }
+  (async () => {
+    const ug = await UGProjects.find({}, "email");
+    const to = ug.map((p) => p.email);
+    const student = await Student.findById(idOf(request.student), "name email rollNumber");
+    const project = await PROJECT_MODEL[request.program].findById(idOf(request.project), "name students");
+    if (request.type === "delete" && outcome === "approved") {
+      const guide = await Faculty.findById(idOf(request.guide), "email");
+      if (student?.email) to.push(student.email);
+      if (guide?.email) to.push(guide.email);
+    }
+    if (!to.length) return;
+    const what = await describe(request);
+    const last = request.history?.at(-1);
+    const result = outcome === "approved" ? "approved" : `not approved by ${ROLE_LABEL[last?.role] || "a reviewer"}${last?.remark ? `: "${last.remark}"` : ""}`;
+    const line = `${what} for ${student?.name || "a student"} (${project?.name || "project"}) was ${result}.`;
+    await getTransporter().sendMail({
+      from: `"IIITS Institute Portal" <${process.env.EMAIL_USER}>`,
+      to,
+      subject: `${outcome === "approved" ? "Approved" : "Not approved"}: ${what} - ${student?.name || "student"}`,
+      text: line,
+      html: `<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#222"><p>${esc(line)}</p><p style="color:#888;font-size:12px">This is an automated message from the IIIT Sri City Institute Portal.</p></div>`,
+    });
+  })().catch((err) => console.error(`[programChangeMailer] outcome mail failed for request ${request._id}:`, err.message));
 }

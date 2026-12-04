@@ -27,7 +27,35 @@ const apschema = new mongoose.Schema({
     // "discontinued" = guide stopped guiding before completion (e.g. the
     // student left the program) - distinct from "completed" so it's not
     // mistaken for a finished project.
-    status: { type: String, enum: ["active", "completed", "discontinued"], default: "active" },
+    status: { type: String, enum: ["active", "completed", "discontinued", "removed"], default: "active" },
+    // Set by UG Projects for a project that started before it was entered here
+    // (the student's semester number, 1-8). Unset: worked out from the first
+    // evaluation or the creation date (utils/semesterUtils.js).
+    startSemester: { type: Number, min: 1, max: 8 },
+    // Direct edits by UG Projects other than the topic (start semester, status).
+    detailHistory: [
+      {
+        _id: false,
+        field: { type: String, required: true },
+        from: { type: String },
+        to: { type: String },
+        role: { type: String, required: true },
+        email: { type: String, required: true },
+        at: { type: Date, default: Date.now },
+      }
+    ],
+
+    // Every topic edit, oldest first.
+    topicHistory: [
+      {
+        _id: false,
+        name: { type: String, required: true },
+        about: { type: String },
+        role: { type: String, required: true },
+        email: { type: String, required: true },
+        at: { type: Date, default: Date.now },
+      }
+    ],
     // Evaluation schedule for the (single) AP semester, set by the guide on
     // approval - e.g. [{maxMarks:25},{maxMarks:25},{maxMarks:50}] means 3
     // evaluations, weighted 25/25/50.
