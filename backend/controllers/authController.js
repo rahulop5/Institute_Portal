@@ -140,9 +140,13 @@ export const handleLogin = async (req, res) => {
       );
       return res.json({ mustSetPassword: true, setupToken: token });
     }
+    // The Dean is an Admin with isDean set; the page uses this to show the
+    // sections that are hidden for other admins (the server checks it again).
+    const isDean = user.role === "Admin" && !!(await Admin.exists({ email: user.email, isDean: true }));
     return res.json({
       name: "User",
       role: user.role,
+      isDean,
       token: signToken(user),
     });
   } catch (err) {
