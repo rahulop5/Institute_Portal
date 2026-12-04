@@ -4,7 +4,9 @@ import {
     getAPDashboard,
     requestFaculty,
     withdrawRequest,
-    addUpdatetoAPProject
+    addUpdatetoAPProject,
+    addTeammate,
+    respondInvite
 } from "../controllers/ugstudentapController.js";
 
 import { editUpdate, deleteUpdate } from "../controllers/studentUpdatesController.js";
@@ -17,6 +19,9 @@ router.get("/", authStudentMiddleware, getAPDashboard);
 router.post("/requestfaculty", authStudentMiddleware, requestFaculty);
 router.post("/withdrawrequest", authStudentMiddleware, withdrawRequest);
 router.post("/addupdate", authStudentMiddleware, addUpdatetoAPProject);
+router.post("/addteammate", authStudentMiddleware, addTeammate);
+// The invited student accepts or declines a team invitation.
+router.post("/respondinvite", authStudentMiddleware, respondInvite);
 router.post("/editupdate", authStudentMiddleware, editUpdate(AP, APRegistration, "AP"));
 router.post("/deleteupdate", authStudentMiddleware, deleteUpdate(AP, APRegistration, "AP"));
 

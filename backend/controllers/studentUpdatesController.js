@@ -31,6 +31,12 @@ async function findOwnUpdate(req, res, Project, Registration, label) {
         res.status(404).json({ message: "Update not found" });
         return null;
     }
+    // On a team project (AP), only the student who posted an update may change it.
+    // Older updates have no author and stay editable by the team, as before.
+    if (update.author && !update.author.equals(student._id)) {
+        res.status(403).json({ message: "You can only change updates you posted" });
+        return null;
+    }
     return { project, update };
 }
 

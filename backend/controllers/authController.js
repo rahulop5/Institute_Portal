@@ -16,7 +16,7 @@ import { str, normEmail } from "../utils/security.js";
 // One verifier for every role. Besides the signature it checks, against the database, that the
 // account still exists with the role in the token and that the token was issued after the last
 // password change/reset, so a reset (e.g. after a stolen password) logs out every old session.
-const verifyAs = (roles) => async (req, res, next) => {
+const verifyAs = (roles, passwordSetup = false) => async (req, res, next) => {
   const authHeader = req.headers.authorization;
   if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
     return res.status(401).json({ message: "Unauthorized" });
@@ -30,17 +30,20 @@ const verifyAs = (roles) => async (req, res, next) => {
   if (typeof decoded?.email !== "string" || typeof decoded.role !== "string") {
     return res.status(403).json({ message: "Invalid or Expired Token" });
   }
+  if ((passwordSetup && decoded.purpose !== "set-password") || (!passwordSetup && decoded.purpose)) {
+    return res.status(403).json({ message: "Invalid session for this action" });
+  }
   if (roles && !roles.includes(decoded.role)) {
     return res.status(403).json({ message: "You dont have access to this page" });
   }
   try {
-    const user = await User.findOne({ email: decoded.email }).select("role passwordChangedAt").lean();
-    if (!user || user.role !== decoded.role) {
+    const user = await User.findOne({ email: decoded.email }).select("role passwordChangedAt mustSetPassword").lean();
+    if (!user || user.role !== decoded.role || Boolean(user.mustSetPassword) !== passwordSetup) {
       return res.status(403).json({ message: "Invalid or Expired Token" });
     }
     // iat has 1-second precision: a token from the same second as the change counts as old
     // (tokens issued after a change are stamped one second later, see signToken).
-    if (user.passwordChangedAt && (decoded.iat || 0) <= Math.floor(new Date(user.passwordChangedAt).getTime() / 1000)) {
+    if (!passwordSetup && user.passwordChangedAt && (decoded.iat || 0) <= Math.floor(new Date(user.passwordChangedAt).getTime() / 1000)) {
       return res.status(403).json({ message: "Invalid or Expired Token" });
     }
   } catch (err) {
@@ -52,6 +55,7 @@ const verifyAs = (roles) => async (req, res, next) => {
 };
 
 export const authMiddleware = verifyAs(null);
+export const authPasswordSetupMiddleware = verifyAs(["Student"], true);
 export const authStudentMiddleware = verifyAs(["Student"]);
 export const authHonorsStudentMiddleware = verifyAs(["Student"]);
 export const authUGProjectsMiddleware = verifyAs(["UGProjects"]);
@@ -62,16 +66,24 @@ export const authFacultyMiddleware = verifyAs(["Faculty"]);
 // Opening/closing feedback and resetting a semester's feedback affect every
 // department at once, so only Dean Academic accounts (Admins with
 // Admin.isDean set) and the portal super-admins below may do them.
-const SUPER_ADMIN_EMAILS = ["prod.admin@iiits.in"];
+// Set in the server's .env (comma-separated), e.g. SUPER_ADMIN_EMAILS=prod.admin@iiits.in,
+// so the list can change without a deploy. Unset = prod.admin, as before this setting existed.
+// Read on each check because dotenv loads after this module is imported.
+const DEFAULT_SUPER_ADMINS = ["prod.admin@iiits.in"];
+const superAdminEmails = () => {
+  const list = (process.env.SUPER_ADMIN_EMAILS || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
+  return list.length ? list : DEFAULT_SUPER_ADMINS;
+};
+const isSuperAdmin = (admin) => superAdminEmails().includes(admin.email?.toLowerCase());
 
 export const canControlFeedback = (admin) =>
-  !!admin && (admin.isDean || SUPER_ADMIN_EMAILS.includes(admin.email?.toLowerCase()));
+  !!admin && (admin.isDean || isSuperAdmin(admin));
 
 // Adding faculty, students or courses and editing, deleting or resetting
 // courses is kept to the staff admin account and the portal super-admins -
 // not HODs, not the Dean.
 export const canManageRecords = (admin) =>
-  !!admin && (admin.isStaff || SUPER_ADMIN_EMAILS.includes(admin.email?.toLowerCase()));
+  !!admin && (admin.isStaff || isSuperAdmin(admin));
 
 // Mount this after authAdminMiddleware on course/student management routes.
 export const requireRecordManagerMiddleware = async (req, res, next) => {
@@ -119,14 +131,57 @@ export const handleLogin = async (req, res) => {
     if (!user || !ok) {
       return res.status(401).json({ message: "Invalid email or password" });
     }
+    if (user.mustSetPassword) {
+      const token = jwt.sign(
+        { email: user.email, role: user.role, purpose: "set-password",
+          credentialVersion: user.passwordChangedAt?.getTime() ?? 0 },
+        process.env.JWT_SECRET,
+        { algorithm: "HS256", expiresIn: "15m" }
+      );
+      return res.json({ mustSetPassword: true, setupToken: token });
+    }
+    // The Dean is an Admin with isDean set; the page uses this to show the
+    // sections that are hidden for other admins (the server checks it again).
+    const isDean = user.role === "Admin" && !!(await Admin.exists({ email: user.email, isDean: true }));
     return res.json({
       name: "User",
       role: user.role,
+      isDean,
       token: signToken(user),
     });
   } catch (err) {
     console.error("login failed:", err);
     return res.status(500).json({ message: "Something went wrong. Please try again." });
+  }
+};
+
+export const setInitialPassword = async (req, res) => {
+  try {
+    const newPassword = str(req.body?.newPassword);
+    if (!newPassword || newPassword.length < MIN_PASSWORD || newPassword.length > MAX_PASSWORD ||
+        Buffer.byteLength(newPassword, "utf8") > 72) {
+      return res.status(400).json({ message: "Use at least 8 characters and at most 72 UTF-8 bytes." });
+    }
+    const user = await User.findOne({ email: req.user.email, mustSetPassword: true });
+    if (!user || (user.passwordChangedAt?.getTime() ?? 0) !== req.user.credentialVersion) {
+      return res.status(403).json({ message: "Sign in again with your temporary password." });
+    }
+    if (await bcrypt.compare(newPassword, user.password)) {
+      return res.status(400).json({ message: "Choose a password different from the temporary password." });
+    }
+    const updated = await User.findOneAndUpdate(
+      { _id: user._id, password: user.password, mustSetPassword: true },
+      {
+        $set: { password: await bcrypt.hash(newPassword, 10), passwordChangedAt: new Date(), mustSetPassword: false },
+        $unset: { resetOtp: "", resetOtpExpire: "" },
+      },
+      { new: true }
+    );
+    if (!updated) return res.status(403).json({ message: "Sign in again to continue." });
+    return res.json({ name: "User", role: updated.role, token: signToken(updated) });
+  } catch (err) {
+    console.error("Initial password setup failed:", err);
+    return res.status(500).json({ message: "Couldn't set your password. Try again." });
   }
 };
 
@@ -301,6 +356,35 @@ const transporter = nodemailer.createTransport({
   },
 });
 
+export const sendTemporaryStudentPassword = ({ email, name, rollNumber }, password) => {
+  if (process.env.PROGRAM_EMAILS === "off" || !process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    throw new Error("Student onboarding email is unavailable");
+  }
+  if (!/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(email)) {
+    throw new Error("Expected one student email address");
+  }
+  return transporter.sendMail({
+    from: process.env.EMAIL_USER,
+    to: email,
+    subject: "Your Institute Portal temporary password",
+    text: `Hi ${name},\n\nYour student roll number is ${rollNumber}.\n\nYour temporary Institute Portal password is: ${password}\n\nOpen the Institute Portal and sign in with this email address and the temporary password. You will be asked to set your own password before continuing.`,
+  });
+};
+
+// Tells the old address that staff moved this login to a new email, so a change
+// the owner didn't expect is noticed. Best effort: skipped when mail is off.
+export const sendLoginEmailChangedNotice = ({ oldEmail, newEmail, name }) => {
+  if (process.env.PROGRAM_EMAILS === "off" || !process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    return Promise.resolve(null);
+  }
+  return transporter.sendMail({
+    from: process.env.EMAIL_USER,
+    to: oldEmail,
+    subject: "Your Institute Portal login email was changed",
+    text: `Hi ${name},\n\nThe Institute Portal login for this address was changed to ${newEmail} by the portal staff, and you have been signed out.\n\nIf you did not expect this, contact the academic office.`,
+  });
+};
+
 // Same answer whether or not the email has an account, so the form can't be used to find accounts.
 const OTP_SENT = { message: "If that email has an account, an OTP has been sent to it." };
 const OTP_INVALID = { message: "Invalid or expired OTP" };
@@ -391,12 +475,14 @@ export const resetPassword = async (req, res) => {
     const user = await checkOtp(req.body);
     if (!user) return res.status(400).json(OTP_INVALID);
 
-    user.password = await bcrypt.hash(newPassword, 10);
-    user.passwordChangedAt = new Date(); // logs out every existing session
-    user.resetOtp = undefined;
-    user.resetOtpExpire = undefined;
-    user.otpVerifyAttempts = 0;
-    await user.save();
+    const result = await User.updateOne(
+      { _id: user._id, password: user.password, resetOtp: user.resetOtp, resetOtpExpire: { $gt: new Date() } },
+      {
+        $set: { password: await bcrypt.hash(newPassword, 10), passwordChangedAt: new Date(), mustSetPassword: false, otpVerifyAttempts: 0 },
+        $unset: { resetOtp: "", resetOtpExpire: "" },
+      }
+    );
+    if (!result.modifiedCount) return res.status(400).json(OTP_INVALID);
 
     return res.status(200).json({ message: "Password reset successfully" });
   } catch (err) {

@@ -1,7 +1,9 @@
 import express from "express";
 import {
     authMiddleware,
+    authPasswordSetupMiddleware,
     changePassword,
+    setInitialPassword,
     handleLogin,
     getProfile,
     // userDetails,
@@ -15,6 +17,7 @@ import { loginLimiter, otpLimiter } from "../utils/rateLimits.js";
 const router=express.Router();
 
 router.post("/login", loginLimiter, handleLogin);
+router.post("/set-password", authPasswordSetupMiddleware, setInitialPassword);
 router.post("/changepassword", authMiddleware,  changePassword);
 router.get("/profile", authMiddleware, getProfile);
 router.post("/updateName", authMiddleware, updateName);

@@ -49,7 +49,7 @@ export const getBTPDashboard = async (req, res) => {
             // student - only the phase label and an informational message change,
             // marking the project complete is an explicit guide action, not a
             // reason to cut the student off from their own results.
-            const evaluations = await BTPEvaluation.find({ projectRef: project._id }).sort({ time: 1 });
+            const evaluations = await BTPEvaluation.find({ projectRef: project._id }).sort({ time: 1 }).populate("panelEvaluations.evaluator", "name");
 
             // Format updates and evaluations
             const updates = project.updates ? project.updates.sort((a, b) => new Date(a.time) - new Date(b.time)) : [];
@@ -71,7 +71,16 @@ export const getBTPDashboard = async (req, res) => {
                     updates: evalUpdates,
                     canstudentsee: currEval.canstudentsee,
                     maxMarks: currEval.maxMarks,
-                    marksgiven: currEval.canstudentsee ? currEval.marksgiven.filter(m => m.student.toString() === btpUser._id.toString()) : null
+                    marksgiven: currEval.canstudentsee ? currEval.marksgiven.filter(m => m.student.toString() === btpUser._id.toString()) : null,
+                    // Released rounds only: what each evaluator gave this student and wrote.
+                    panel: currEval.canstudentsee
+                        ? currEval.panelEvaluations.filter(pe => pe.submitted).map(pe => ({
+                            name: pe.evaluator?.name || "Evaluator",
+                            marks: pe.panelmarks.find(m => m.student.toString() === btpUser._id.toString())?.marks ?? null,
+                            remark: pe.remark || "",
+                            at: pe.submittedAt || null,
+                        }))
+                        : null
                 });
             }
 
@@ -205,7 +214,17 @@ export const requestTopic = async (req, res) => {
             return res.status(400).json({ message: "Already requested this topic" });
         }
 
-        // 5. Add Request
+        // 5. Check the topic exists and is visible to this student (another student's
+        // private proposal is not), before anything is saved.
+        const topicDoc = await BTPTopic.findById(topicDocId);
+        if (!topicDoc) return res.status(404).json({ message: "Topic document not found" });
+
+        const subTopic = topicDoc.topics.id(topicId);
+        if (!subTopic || !visibleTopics(topicDoc, btpUser).some((t) => t._id.equals(subTopic._id))) {
+            return res.status(404).json({ message: "Specific topic not found" });
+        }
+
+        // 6. Add Request
         btpUser.requests.push({
             topic: topicDocId,
             subTopicId: topicId,
@@ -215,12 +234,7 @@ export const requestTopic = async (req, res) => {
         });
         await btpUser.save();
 
-        // 6. Update BTPTopic
-        const topicDoc = await BTPTopic.findById(topicDocId);
-        if (!topicDoc) return res.status(404).json({ message: "Topic document not found" });
-
-        const subTopic = topicDoc.topics.id(topicId);
-        if (!subTopic) return res.status(404).json({ message: "Specific topic not found" });
+        // 7. Update BTPTopic
 
         topicDoc.requests.push({
             student: btpUser._id,

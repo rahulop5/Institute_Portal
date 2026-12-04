@@ -22,6 +22,7 @@ const userschema=new mongoose.Schema({
     otpVerifyAttempts: { type: Number, default: 0 },
     // Tokens issued before this are rejected (set on password change / reset).
     passwordChangedAt: { type: Date },
+    mustSetPassword: { type: Boolean, default: false },
 });
 
 export default mongoose.model("User", userschema);

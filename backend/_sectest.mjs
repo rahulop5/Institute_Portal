@@ -278,6 +278,9 @@ try {
     // ============================================================ D. feedback anonymity + admin scope
     console.log("\nD. Feedback anonymity and admin scope");
     await feedbackChecks(course);
+    // ============================================================ E. projects, admin scope, dev scripts (Round 25)
+    console.log("\nE. Projects, admin scope and dev scripts");
+    await projectChecks();
 } catch (e) {
     fail++; failures.push(`crashed: ${e.message}`);
     console.error("\nSuite crashed:", e);
@@ -355,3 +358,145 @@ async function feedbackChecks(course) {
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail) console.log("Failed:\n - " + failures.join("\n - "));
 process.exitCode = fail ? 1 : 0;
+
+async function projectChecks() {
+    // Throwaway students sectest.ap1 (team lead), sectest.ap2 (invited), sectest.ap3 (stranger), an AP
+    // project for ap1 with demo.guide, and a few planted records. All removed at the end.
+    const T = (n) => tokens[`demo.${n}${D}`];
+    const emails = [1, 2, 3].map((i) => `sectest.ap${i}${D}`);
+    const ADMIN3 = `sectest.eceadmin${D}`;
+    const guide = await db.collection("faculties").findOne({email: `demo.guide${D}`});
+    const evaluator = await db.collection("faculties").findOne({email: `demo.evaluator${D}`});
+    const made = {regs: [], ap: null, pcrs: [], evals: [], topicDoc: null, topicId: null};
+    const cleanup = async () => {
+        const old = await db.collection("students").find({email: {$in: emails}}).toArray();
+        await db.collection("apregistrations").deleteMany({student: {$in: old.map((s) => s._id)}});
+        await db.collection("programchangerequests").deleteMany({student: {$in: old.map((s) => s._id)}});
+        await db.collection("aps").deleteMany({name: "Sectest AP project"});
+        await db.collection("users").deleteMany({email: {$in: [...emails, ADMIN3]}});
+        await db.collection("admins").deleteMany({email: ADMIN3});
+        await db.collection("students").deleteMany({email: {$in: emails}});
+        await db.collection("btpevaluations").deleteMany({_id: {$in: made.evals}});
+        if (guide) await db.collection("apfacultyrequests").updateOne({faculty: guide._id}, {$pull: {requests: {proposalTitle: "sectest invite"}}});
+        if (made.topicDoc) await db.collection("btptopics").updateOne({_id: made.topicDoc}, {$pull: {topics: {_id: made.topicId}, requests: {topic: made.topicId}}});
+    };
+    await cleanup();
+    try {
+        // ---- fixtures
+        const ids = [];
+        for (const [i, email] of emails.entries()) {
+            const st = await db.collection("students").insertOne({name: `Sectest AP ${i + 1}`, email, rollNumber: `SECTESTAP${i + 1}`, department: "CSE", batch: "2023"});
+            await db.collection("users").insertOne({name: `Sectest AP ${i + 1}`, email, password: await bcrypt.hash(PW, 10), role: "Student", referenceId: st.insertedId, lastlogin: new Date()});
+            ids.push(st.insertedId);
+        }
+        const [s1, s2, s3] = ids;
+        const tk = {};
+        for (const [i, email] of emails.entries()) tk[i + 1] = await login(email);
+
+        // ---- A1: nobody joins an AP team without agreeing
+        const reg1 = (await db.collection("apregistrations").insertOne({student: s1, requests: []})).insertedId;
+        await db.collection("apfacultyrequests").updateOne({faculty: guide._id},
+            {$push: {requests: {student: reg1, proposalTitle: "sectest invite", proposalText: "x", teammates: [s2], acceptedTeammates: [], isapproved: false, forwarded: false}}},
+            {upsert: true});
+        let r = await call("POST", "/faculty/ap/approverequest", {token: T("guide"), body: {studentId: String(s1), evaluationConfig: [{maxMarks: 50}]}});
+        check("faculty cannot forward a team proposal before the teammate accepts", r.status === 400 && /accept/i.test(r.json?.message || ""), short(r));
+        r = await call("GET", "/student/ap", {token: tk[2]});
+        const inv = (r.json?.teamInvites || []).find((x) => x.title === "sectest invite");
+        check("invited student sees the invitation waiting for an answer", !!inv?.respond, short(r));
+        r = await call("POST", "/student/ap/respondinvite", {token: tk[3], body: {kind: "proposal", facultyId: String(guide._id), leadId: String(reg1), accept: true}});
+        check("a student who wasn't invited cannot accept for someone else", r.status === 404, short(r));
+        r = await call("POST", "/student/ap/respondinvite", {token: tk[2], body: {kind: "proposal", facultyId: String(guide._id), leadId: String(reg1), accept: true}});
+        let doc = await db.collection("apfacultyrequests").findOne({faculty: guide._id});
+        let entry = doc.requests.find((x) => x.proposalTitle === "sectest invite");
+        check("invited student can accept", r.status === 200 && entry.acceptedTeammates.some((t) => t.equals(s2)), short(r));
+        r = await call("POST", "/student/ap/respondinvite", {token: tk[2], body: {kind: "proposal", facultyId: String(guide._id), leadId: String(reg1), accept: false}});
+        doc = await db.collection("apfacultyrequests").findOne({faculty: guide._id});
+        entry = doc.requests.find((x) => x.proposalTitle === "sectest invite");
+        check("declining takes the student off the proposal", r.status === 200 && !entry.teammates.some((t) => t.equals(s2)), short(r));
+
+        // team_add after approval: waits for the new member, hidden from the guide until then
+        const apId = (await db.collection("aps").insertOne({name: "Sectest AP project", about: "x", studentbatch: "2023", guide: guide._id, evaluators: [],
+            students: [{student: reg1}], status: "active", evaluationConfig: [{maxMarks: 50}],
+            updates: [{_id: new mongoose.Types.ObjectId(), update: "lead's update", time: new Date(), author: s1}, {_id: new mongoose.Types.ObjectId(), update: "old update", time: new Date()}]})).insertedId;
+        await db.collection("apregistrations").updateOne({_id: reg1}, {$set: {project: apId}});
+        r = await call("POST", "/student/ap/addteammate", {token: tk[1], body: {email: `nobody.here${D}`}});
+        const r2 = await call("POST", "/student/ap/addteammate", {token: tk[1], body: {email: `demo.guide${D}`}});
+        const strip = (m) => (m || "").replace(/\S+@\S+/, "");
+        check("teammate lookup gives the same answer for unknown and unavailable emails", r.status === 400 && strip(r.json?.message) === strip(r2.json?.message), `${short(r)} | ${short(r2)}`);
+        const pcr = (await db.collection("programchangerequests").insertOne({student: s1, program: "ap", type: "team_add", project: apId, projectModel: "AP", guide: guide._id,
+            newMember: s3, reason: "Add Sectest AP 3 to the team", status: "pending_member", history: [{role: "Student", email: emails[0], action: "submitted", at: new Date()}], createdAt: new Date(), updatedAt: new Date()})).insertedId;
+        r = await call("GET", "/programchange/faculty", {token: T("guide")});
+        check("guide doesn't see a teammate request before the new member accepts", r.status === 200 && !r.text.includes(String(pcr)), short(r));
+        r = await call("POST", "/student/ap/respondinvite", {token: tk[2], body: {kind: "team_add", requestId: String(pcr), accept: true}});
+        check("another student cannot accept someone else's team invitation", r.status === 404, short(r));
+        r = await call("POST", "/student/ap/respondinvite", {token: tk[3], body: {kind: "team_add", requestId: String(pcr), accept: true}});
+        const after = await db.collection("programchangerequests").findOne({_id: pcr});
+        check("once the new member accepts, it goes to the guide", r.status === 200 && after.status === "pending_faculty", short(r));
+
+        // ---- A6: students see no reviewer emails
+        await db.collection("programchangerequests").updateOne({_id: pcr}, {$set: {status: "rejected"}, $push: {history: {role: "Faculty", email: `demo.guide${D}`, action: "rejected", remark: "no", at: new Date()}}});
+        r = await call("GET", "/programchange/student", {token: tk[1]});
+        const hist = [...(r.json?.programs || []).flatMap((p) => [p.openRequest, p.pendingTopicChange]), ...(r.json?.pastRequests || [])].filter(Boolean).flatMap((x) => x.history || []);
+        check("student's program-change history carries no reviewer emails", r.status === 200 && hist.length > 0 && hist.every((h) => !("email" in h)) && !JSON.stringify(hist).includes("@"), short(r));
+
+        // ---- A3: only the author edits an update
+        const apDoc = await db.collection("aps").findOne({_id: apId});
+        const [mine, legacy] = apDoc.updates;
+        const reg3 = (await db.collection("apregistrations").insertOne({student: s3, project: apId, requests: []})).insertedId;
+        await db.collection("aps").updateOne({_id: apId}, {$push: {students: {student: reg3}}});
+        r = await call("POST", "/student/ap/editupdate", {token: tk[3], body: {updateId: String(mine._id), update: "tampered"}});
+        check("a teammate cannot edit someone else's update", r.status === 403, short(r));
+        r = await call("POST", "/student/ap/deleteupdate", {token: tk[3], body: {updateId: String(mine._id)}});
+        check("a teammate cannot delete someone else's update", r.status === 403, short(r));
+        r = await call("POST", "/student/ap/editupdate", {token: tk[1], body: {updateId: String(mine._id), update: "edited by author"}});
+        check("the author can still edit their update", r.status === 200, short(r));
+        r = await call("POST", "/student/ap/editupdate", {token: tk[3], body: {updateId: String(legacy._id), update: "legacy edit"}});
+        check("older updates without an author stay editable by the team", r.status === 200, short(r));
+
+        // ---- A2: evaluators don't see unreleased marks of others
+        const btp = await db.collection("btps").findOne({"evaluators.evaluator": evaluator._id});
+        if (!btp) console.log("  skipped: no BTP project with demo.evaluator");
+        else {
+            const ev = (await db.collection("btpevaluations").insertOne({projectRef: btp._id, time: new Date(), canstudentsee: false, maxMarks: 50, remark: "guide's private remark",
+                marksgiven: [{student: btp.students?.[0]?.student || new mongoose.Types.ObjectId(), guidemarks: 41}],
+                panelEvaluations: [{evaluator: new mongoose.Types.ObjectId(), submitted: true, panelmarks: [{student: new mongoose.Types.ObjectId(), marks: 33}], remark: "other panel's remark"},
+                    {evaluator: evaluator._id, submitted: false, panelmarks: []}]})).insertedId;
+            made.evals.push(ev);
+            r = await call("GET", `/faculty/btp/viewprojectevaluator?projid=${btp._id}`, {token: T("evaluator")});
+            const e = (r.json?.project?.evaluations || []).find((x) => String(x._id) === String(ev));
+            check("evaluator sees only their own entry in an unreleased round",
+                r.status === 200 && e && (e.marksgiven || []).length === 0 && !e.remark && e.panelEvaluations.length === 1 && String(e.panelEvaluations[0].evaluator) === String(evaluator._id), short(r));
+        }
+
+        // ---- A4: a student can't request another student's private proposal
+        const topicDoc = await db.collection("btptopics").findOne({faculty: guide._id});
+        if (!topicDoc) console.log("  skipped: demo.guide has no BTP topic list");
+        else {
+            made.topicDoc = topicDoc._id;
+            made.topicId = new mongoose.Types.ObjectId();
+            await db.collection("btptopics").updateOne({_id: topicDoc._id}, {$push: {topics: {_id: made.topicId, name: "sectest private proposal", about: "x", proposedBy: new mongoose.Types.ObjectId()}}});
+            r = await call("POST", "/student/btp/requesttopic", {token: tk[2], body: {topicDocId: String(topicDoc._id), topicId: String(made.topicId), message: "let me in"}});
+            const reqd = await db.collection("btptopics").findOne({_id: topicDoc._id, "requests.topic": made.topicId});
+            if (r.status !== 404) console.log(`  (note: requesttopic answered ${r.status}: ${r.json?.message})`);
+            check("student cannot request another student's private proposal", r.status === 404 && !reqd, short(r));
+        }
+
+        // ---- F5: department admin sees only their departments' students
+        const ad = await db.collection("admins").insertOne({name: "Sectest ECE Admin", email: ADMIN3, departments: ["ECE"], isStaff: false, isDean: false});
+        await db.collection("users").insertOne({name: "x", email: ADMIN3, password: await bcrypt.hash(PW, 10), role: "Admin", referenceId: ad.insertedId, lastlogin: new Date()});
+        const ece = await login(ADMIN3);
+        r = await call("GET", "/puser/feedback/dashboard/students", {token: ece});
+        check("department admin's student list holds only their department's courses",
+            r.status === 200 && (r.json?.courses || []).every((c) => c.department === "ECE") && !r.text.includes(`demo.fd001${D}`), short(r));
+
+        // ---- F1: dev account scripts can't target production
+        const scripts = fs.readdirSync(".").filter((f) => /^_createdev.*\.mjs$/.test(f));
+        const unguarded = scripts.filter((f) => {
+            const src = fs.readFileSync(f, "utf8");
+            return !src.includes('TEST_DB === "clgproject"') || /dbName:\s*"clgproject/.test(src) || src.indexOf("process.exit(1)") > src.indexOf("mongoose.connect");
+        });
+        check(`all ${scripts.length} dev-account scripts refuse the production database`, scripts.length > 0 && unguarded.length === 0, unguarded.join(", "));
+    } finally {
+        await cleanup();
+    }
+}

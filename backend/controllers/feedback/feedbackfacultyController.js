@@ -2,7 +2,8 @@ import Enrollment from "../../models/feedback/Enrollment.js";
 import Faculty from "../../models/Faculty.js";
 import Analytics from "../../models/feedback/Analytics.js";
 import Course from "../../models/feedback/Course.js";
-import { getCurrentSemester, sortSemestersDesc, pickFacultySemester } from "../../utils/semesterUtils.js";
+import { getCurrentSemester, sortSemestersDesc, pickFacultySemester, isValidSemesterCode } from "../../utils/semesterUtils.js";
+import { loadReportAnalytics, enrollmentCounts, reportCourses, buildFacultyReport } from "../../utils/feedbackReport.js";
 import { protectCourseStats } from "../../utils/feedbackPrivacy.js";
 
 export const facultyDashboard = async (req, res) => {
@@ -269,5 +270,34 @@ export const getAvailableFacultySemesters = async (req, res) => {
     return res.status(500).json({
       message: "Error fetching available semesters",
     });
+  }
+};
+// Full feedback report of the logged-in faculty member for one semester
+// (the page turns it into an Excel or PDF download).
+export const facultyFeedbackReport = async (req, res) => {
+  try {
+    const faculty = await Faculty.findOne({ email: req.user.email }).lean();
+    if (!faculty) {
+      return res.status(404).json({ message: "Faculty not found" });
+    }
+    const allSemesters = sortSemestersDesc(
+      await Course.distinct("semester", { faculty: faculty._id })
+    );
+    const semester = pickFacultySemester(req.query.semester, allSemesters);
+    if (typeof semester !== "string" || !isValidSemesterCode(semester)) {
+      return res.status(400).json({ message: "Invalid semester" });
+    }
+
+    const [analytics] = await loadReportAnalytics([faculty._id]);
+    const courses = reportCourses(analytics, semester);
+    const enrolled = await enrollmentCounts(courses.map((c) => c.course._id));
+    return res.status(200).json({
+      semester,
+      generatedAt: new Date().toISOString(),
+      reports: [buildFacultyReport(faculty, courses, semester, enrolled)],
+    });
+  } catch (err) {
+    console.error("Error building faculty feedback report:", err);
+    return res.status(500).json({ message: "Error building feedback report" });
   }
 };

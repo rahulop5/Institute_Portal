@@ -4,6 +4,9 @@ import {
     addFacultyCSV, 
     addFacultyStudentstoCourse, 
     addStudentsCSV,
+    listStudentRecords,
+    updateStudent,
+    deleteStudent,
     adminDashboardCourse,
     adminDashboardFaculty,
     adminDashboardStudent,
@@ -18,7 +21,11 @@ import {
     getAvailableSemesters,
     toggleFeedback,
     getFeedbackStatus,
-    resetFeedbackPreview
+    resetFeedbackPreview,
+    updateFaculty,
+    deleteFaculty,
+    facultyFeedbackReportAdmin,
+    allFacultyFeedbackReport
 } from "../../controllers/feedback/feedbackadminController.js";
 import upload from "../../config/multer.js";
 import { rejectOperators } from "../../utils/security.js";
@@ -37,7 +44,12 @@ router.get("/dashboard/course", authAdminMiddleware, viewCourse);
 // database feeding
 router.post("/addcourse", authAdminMiddleware, requireRecordManagerMiddleware, upload.single("file"), rejectOperators, addCourse);
 router.post("/addFacultyCSV", authAdminMiddleware, requireRecordManagerMiddleware, upload.single("file"), rejectOperators, addFacultyCSV);
+router.post("/updateFaculty", authAdminMiddleware, requireRecordManagerMiddleware, rejectOperators, updateFaculty);
+router.delete("/deletefaculty", authAdminMiddleware, requireRecordManagerMiddleware, deleteFaculty);
 router.post("/addStudentsCSV", authAdminMiddleware, requireRecordManagerMiddleware, upload.single("file"), rejectOperators, addStudentsCSV);
+router.get("/students", authAdminMiddleware, requireRecordManagerMiddleware, listStudentRecords);
+router.post("/updateStudent", authAdminMiddleware, requireRecordManagerMiddleware, rejectOperators, updateStudent);
+router.delete("/students/:studentId", authAdminMiddleware, requireRecordManagerMiddleware, deleteStudent);
 
 //course actions
 router.get("/viewCourse", authAdminMiddleware, viewCourse);
@@ -66,6 +78,10 @@ router.get("/semesters", authAdminMiddleware, getAvailableSemesters);
 //faculty actions(only viewing)
 router.get("/viewFaculty", authAdminMiddleware, viewFaculty);
 router.get("/viewFacultyCourseStatistics", authAdminMiddleware, viewFacultyCourseStatistics);
+
+// feedback report downloads (Excel / PDF made in the browser)
+router.get("/report/faculty", authAdminMiddleware, facultyFeedbackReportAdmin);
+router.get("/report/all", authAdminMiddleware, allFacultyFeedbackReport);
 
 
 export default router;
