@@ -9,6 +9,7 @@ import cors from "cors";
 import helmet from "helmet";
 import {rejectOperators, errorHandler} from "./utils/security.js";
 import authRoutes from "./routes/authRoutes.js";
+import ug1Routes from "./routes/ug1Routes.js";
 import { HIDDEN_PROGRAM_PATHS, hiddenProgramsGate } from "./utils/hiddenPrograms.js";
 import ugstudentbtpRoutes from "./routes/ugstudentbtpRoutes.js";
 import staffbtpRoutes from "./routes/staffbtpRoutes.js";
@@ -55,6 +56,9 @@ if (process.env.NODE_ENV === "production" && !process.env.TRUST_PROXY) {
 connectDB();
 
 app.use("/auth", authRoutes);
+
+// First-time login for UG1 students, until M26 ends
+app.use("/ug1", ug1Routes);
 
 // Hidden modules: closed to everyone but the allowed emails (see utils/hiddenPrograms.js).
 app.use(HIDDEN_PROGRAM_PATHS, hiddenProgramsGate);

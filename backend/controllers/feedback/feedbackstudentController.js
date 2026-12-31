@@ -375,7 +375,42 @@ export const updateFeedback = async (req, res) => {
   }
 };
 
-export const submitFeedback = async (req, res) => {
+// Every submission updates its faculty's Analytics document, so students submitting at the same
+// moment conflict and MongoDB asks all but one to retry. Submissions therefore run one after
+// another, and a conflict that still happens (e.g. a second server process) is retried here.
+// A failed attempt saves nothing, so a retry can't count a student twice.
+const SUBMIT_RETRY_MS = 20 * 1000;
+const SUBMIT_TURN_MS = 10 * 1000; // one stuck submission can't hold up the rest for longer
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const isRetryable = (err) =>
+  !!err?.hasErrorLabel?.("TransientTransactionError") || !!err?.hasErrorLabel?.("UnknownTransactionCommitResult");
+
+let lastSubmission = Promise.resolve();
+const inTurn = (work) => {
+  const run = lastSubmission.then(work);
+  const finished = run.catch(() => {});
+  lastSubmission = lastSubmission.then(() => Promise.race([finished, wait(SUBMIT_TURN_MS)]));
+  return run;
+};
+
+export const submitFeedback = (req, res) =>
+  inTurn(async () => {
+    const giveUpAt = Date.now() + SUBMIT_RETRY_MS;
+    for (let attempt = 1; ; attempt++) {
+      const err = await trySubmitFeedback(req, res);
+      if (!err) return; // replied
+      if (!isRetryable(err) || Date.now() > giveUpAt) {
+        console.error("Error submitting feedback:", err);
+        return res.status(500).json({
+          message: "Error submitting feedback",
+        });
+      }
+      await wait(Math.random() * Math.min(50 * attempt, 500));
+    }
+  });
+
+// One attempt. Sends the reply, or returns the error if it failed (nothing is saved then).
+const trySubmitFeedback = async (req, res) => {
   const session = await mongoose.startSession();
   session.startTransaction();
   try {
@@ -385,7 +420,7 @@ export const submitFeedback = async (req, res) => {
     if (feedbackConfig && !feedbackConfig.isOpen) {
       await session.abortTransaction();
       session.endSession();
-      return res.status(403).json({ message: "Feedback submission has been closed by the admin." });
+      return void res.status(403).json({ message: "Feedback submission has been closed by the admin." });
     }
 
     const { feedbacks } = req.body;
@@ -394,21 +429,26 @@ export const submitFeedback = async (req, res) => {
     if (!student) {
       await session.abortTransaction();
       session.endSession();
-      return res.status(404).json({ message: "Student not found" });
+      return void res.status(404).json({ message: "Student not found" });
     }
 
     const feedback = await Feedback.findOne({ student: student._id, semester: getCurrentSemester() }).session(session);
     if (!feedback) {
       await session.abortTransaction();
       session.endSession();
-      return res.status(404).json({ message: "Feedback record not found" });
+      return void res.status(404).json({ message: "Feedback record not found" });
     }
 
     if (feedback.submitted) {
       await session.abortTransaction();
       session.endSession();
-      return res.status(400).json({ message: "Feedback already submitted" });
+      return void res.status(400).json({ message: "Feedback already submitted" });
     }
+
+    // Read once: looking up each question per answer made submissions slow and more likely to conflict
+    const questionById = new Map(
+      (await Question.find().select("type order").session(session)).map((q) => [q._id.toString(), q])
+    );
 
     // --- Validation and population of responses ---
     for (const page of feedbacks) {
@@ -423,7 +463,7 @@ export const submitFeedback = async (req, res) => {
       if (!existingEntry) {
         await session.abortTransaction();
         session.endSession();
-        return res.status(400).json({
+        return void res.status(400).json({
           message: `No feedback entry found for course ${courseId} and faculty ${facultyId}`,
         });
       }
@@ -436,16 +476,16 @@ export const submitFeedback = async (req, res) => {
         if (!existingAns) {
           await session.abortTransaction();
           session.endSession();
-          return res.status(400).json({
+          return void res.status(400).json({
             message: `Unknown question ${ans.question} for course ${courseId} and faculty ${facultyId}`,
           });
         }
 
-        const question = await Question.findById(ans.question).select("type order").session(session);
+        const question = questionById.get(ans.question);
         if (!question) {
           await session.abortTransaction();
           session.endSession();
-          return res.status(400).json({
+          return void res.status(400).json({
             message: `Question ${ans.question} not found in database`,
           });
         }
@@ -459,7 +499,7 @@ export const submitFeedback = async (req, res) => {
             if (!Number.isInteger(val) || val < 1 || val > 10) {
               await session.abortTransaction();
               session.endSession();
-              return res.status(400).json({
+              return void res.status(400).json({
                 message: `Invalid rating (${ans.response}) for question ${question._id}. Expected 1–10.`,
               });
             }
@@ -476,9 +516,8 @@ export const submitFeedback = async (req, res) => {
       }
 
       //  Mark as completed only if all MANDATORY RATING questions are answered
-      const everyAnswered = await Promise.all(
-        existingEntry.answers.map(async (a) => {
-          const q = await Question.findById(a.question).select("type order").session(session);
+      const everyAnswered = existingEntry.answers.map((a) => {
+          const q = questionById.get(a.question.toString());
           if (!q) return false;
           
           // Optional questions: 14 and 15
@@ -490,8 +529,7 @@ export const submitFeedback = async (req, res) => {
             return a.response !== null && a.response !== "";
           }
           return true; // text questions can be empty
-        })
-      );
+        });
 
       existingEntry.completed = everyAnswered.every(Boolean);
     }
@@ -504,7 +542,7 @@ export const submitFeedback = async (req, res) => {
       // But if user skipped 14/15, we returned TRUE above, so it IS complete.
       await session.abortTransaction();
       session.endSession();
-      return res.status(400).json({
+      return void res.status(400).json({
         message: "Cannot submit. Some mandatory feedback pages/questions are incomplete.",
         incompleteCount: incomplete.length,
       });
@@ -582,9 +620,7 @@ export const submitFeedback = async (req, res) => {
 
       // --- Update question analytics ---
       for (const ans of f.answers) {
-        const question = await Question.findById(ans.question).select(
-          "type order"
-        ).session(session);
+        const question = questionById.get(ans.question.toString());
         if (!question) continue;
 
         let qEntry = courseEntry.questions.find(
@@ -649,16 +685,13 @@ export const submitFeedback = async (req, res) => {
     await session.commitTransaction();
     session.endSession();
 
-    return res.status(200).json({
+    return void res.status(200).json({
       message: "Feedback successfully submitted and analytics updated!",
     });
   } catch (err) {
-    console.error("Error submitting feedback:", err);
-    await session.abortTransaction();
+    await session.abortTransaction().catch(() => {}); // already over if the commit itself failed
     session.endSession();
-    return res.status(500).json({
-      message: "Error submitting feedback",
-    });
+    return err;
   }
 };  
 // update the statistics of faculty with each submission
