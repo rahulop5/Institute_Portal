@@ -8,13 +8,31 @@
  * Examples: M25 = Monsoon 2025, S26 = Spring 2026
  */
 
+// Monsoon 2026 feedback stays open into January, so M26 stays the current semester until this
+// moment (1 Feb 2027, 00:00 IST). The UG1 first-time login (/ug1) closes at the same time.
+// To move it without a code change, set M26_ENDS_AT in .env, e.g. 2027-02-15T00:00:00+05:30.
+const M26_ENDS_AT = "2027-02-01T00:00:00+05:30";
+
+export function m26EndsAt() {
+  const fromEnv = new Date(process.env.M26_ENDS_AT || "");
+  return Number.isNaN(fromEnv.getTime()) ? new Date(M26_ENDS_AT) : fromEnv;
+}
+
 /**
- * Returns the current semester code based on the server date.
+ * The semester feedback runs for: the calendar one, except that M26 is kept until m26EndsAt().
+ * @returns {string} e.g. "S26", "M26"
+ */
+export function getCurrentSemester(now = new Date()) {
+  const calendar = getCalendarSemester(now);
+  return calendar === "S27" && now < m26EndsAt() ? "M26" : calendar;
+}
+
+/**
+ * Returns the semester code of the server date alone. New courses are filed under this one.
  * Jan–Jun → Spring (S), Jul–Dec → Monsoon (M)
  * @returns {string} e.g. "S26", "M26"
  */
-export function getCurrentSemester() {
-  const now = new Date();
+export function getCalendarSemester(now = new Date()) {
   const month = now.getMonth() + 1; // 1-indexed
   const year = now.getFullYear() % 100; // last 2 digits
   const yy = String(year).padStart(2, "0");

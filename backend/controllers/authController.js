@@ -107,7 +107,7 @@ export const requireDeanMiddleware = async (req, res, next) => {
   next();
 };
 
-const signToken = (user) => {
+export const signToken = (user) => {
   const now = Math.floor(Date.now() / 1000);
   const changed = user.passwordChangedAt ? Math.floor(new Date(user.passwordChangedAt).getTime() / 1000) : 0;
   const iat = Math.max(now, changed + 1);
@@ -435,7 +435,7 @@ export const forgotPassword = async (req, res) => {
 };
 
 // Spends one try atomically before comparing, so parallel guessing can't exceed MAX_OTP_TRIES.
-async function checkOtp(body) {
+export async function checkOtp(body) {
   const email = normEmail(body?.email);
   const otp = str(body?.otp);
   if (!email || !otp || !/^\d{6}$/.test(otp)) return null;

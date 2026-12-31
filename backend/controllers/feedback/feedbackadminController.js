@@ -27,7 +27,7 @@ import MeetingRequestLog from "../../models/MeetingRequestLog.js";
 import ProgramChangeRequest from "../../models/ProgramChangeRequest.js";
 import BTPRegistration from "../../models/BTPRegistration.js";
 import HonorsRegistration from "../../models/HonorsRegistration.js";
-import { getCurrentSemester, getPreviousSemester, sortSemestersDesc, pickFacultySemester, isValidSemesterCode } from "../../utils/semesterUtils.js";
+import { getCurrentSemester, getCalendarSemester, getPreviousSemester, sortSemestersDesc, pickFacultySemester, isValidSemesterCode } from "../../utils/semesterUtils.js";
 import { loadReportAnalytics, enrollmentCounts, reportCourses, buildFacultyReport } from "../../utils/feedbackReport.js";
 import { canManageRecords, canControlFeedback, sendTemporaryStudentPassword, sendLoginEmailChangedNotice } from "../authController.js";
 import FeedbackConfig from "../../models/feedback/FeedbackConfig.js";
@@ -1025,8 +1025,9 @@ export const addCourse = async (req, res) => {
     const { name, code, facultyEmails, abbreviation, credits, coursetype, ug, department } =
       req.body;
 
-    // Auto-set semester to current semester
-    const semester = getCurrentSemester();
+    // Auto-set semester from today's date (not getCurrentSemester: while M26 feedback is
+    // kept open in January, a new course still belongs to S27)
+    const semester = getCalendarSemester();
 
     // Get logged-in admin's department
     const adminEmail = req.user.email;
@@ -2319,6 +2320,11 @@ export const updateCourseStudents = async (req, res) => {
   }
 };
 
+// Student forms of these semesters must be kept: Analytics has the faculty's scores and
+// comments, but not each student's answers. A reset refuses to delete them.
+const KEPT_SEMESTERS = ["S26", "M26"];
+const keptMessage = (semester) => `${semester} feedback is protected, so it can't be deleted.`;
+
 //Reset the feedback system — deletes feedback for a specific semester
 // If ?semester is provided, deletes that semester's feedback
 // Otherwise deletes the PREVIOUS semester's feedback
@@ -2327,6 +2333,9 @@ export const updateCourseStudents = async (req, res) => {
 export const resetFeedbackPreview = async (req, res) => {
   try {
     const semester = getPreviousSemester();
+    if (KEPT_SEMESTERS.includes(semester)) {
+      return res.status(409).json({ message: keptMessage(semester), semester });
+    }
     const [total, submitted] = await Promise.all([
       Feedback.countDocuments({ semester }),
       Feedback.countDocuments({ semester, submitted: true }),
@@ -2346,6 +2355,10 @@ export const resetFeedbackPreview = async (req, res) => {
 export const resetFeedback = async (req, res) => {
   try {
     const targetSemester = getPreviousSemester();
+
+    if (KEPT_SEMESTERS.includes(targetSemester)) {
+      return res.status(409).json({ message: keptMessage(targetSemester), semester: targetSemester });
+    }
 
     if (req.body?.confirmSemester !== targetSemester) {
       return res.status(400).json({

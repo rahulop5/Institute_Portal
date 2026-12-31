@@ -29,3 +29,13 @@ export const otpLimiter = rateLimit({
     keyGenerator: (req) => `i:${req.ip}`,
     handler: tooMany("Too many requests. Try again in 15 minutes."),
 });
+
+// UG1 first-time login (/ug1). Whole classes share one campus IP, so these per-IP limits are
+// higher than otpLimiter's; the per-account limits are in ug1LoginController.js and checkOtp.
+const ug1PerIp = (limit) => rateLimit({
+    ...common, windowMs: 15 * 60 * 1000, limit, skip: skipUntrustedProxy,
+    keyGenerator: (req) => `i:${req.ip}`,
+    handler: tooMany("Too many requests from this network. Try again in 15 minutes."),
+});
+export const ug1SendLimiter = ug1PerIp(500);
+export const ug1CodeLimiter = ug1PerIp(1500);
